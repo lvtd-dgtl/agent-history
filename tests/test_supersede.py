@@ -91,6 +91,81 @@ def test_different_users_on_different_hosts_are_different_things():
     assert not any(h and h["kind"] == "ssh-target" for h in hints([a, b]))
 
 
+def test_a_shared_common_login_on_two_named_hosts_is_not_a_migration():
+    # Review of #70: anchored on "root" alone, db1 looked replaced by web7.
+    a = hit("checked the slow query log: ssh root@db1.example.com", "2026-01-01", "a")
+    b = hit("restarted nginx: ssh root@web7.example.com", "2026-06-01", "b")
+    assert hints([a, b]) == [None, None]
+
+
+def test_a_shared_common_login_on_two_addresses_is_not_a_migration():
+    a = hit("postgres replica: ssh root@10.0.0.5", "2026-01-01", "a")
+    b = hit("nginx edge: ssh root@10.0.0.9", "2026-06-01", "b")
+    assert hints([a, b]) == [None, None]
+
+
+@pytest.mark.parametrize("user", ["ubuntu", "admin", "ec2-user"])
+def test_common_logins_name_nothing_by_themselves(user):
+    a = hit(f"metrics box: ssh {user}@10.0.0.5", "2026-01-01", "a")
+    b = hit(f"build runner: ssh {user}@10.0.0.9", "2026-06-01", "b")
+    assert hints([a, b]) == [None, None]
+
+
+def test_a_common_login_still_hints_when_the_host_name_moves_to_a_new_address():
+    a = hit("ssh root@db1.example.com for the primary database", "2026-01-01", "a")
+    b = hit("db1 has a new address after the rebuild: ssh root@10.0.0.9", "2026-06-01", "b")
+    got = hints([a, b])
+    assert got[0]["kind"] == "ssh-target"
+    assert (got[0]["old"], got[0]["new"]) == ("db1.example.com", "10.0.0.9")
+
+
+def test_a_common_login_still_hints_with_shared_context():
+    a = hit("the hexboard database: ssh root@10.20.0.5", "2026-01-01", "a")
+    b = hit("hexboard database migrated, ssh root@10.20.0.9 now", "2026-06-01", "b")
+    got = hints([a, b])
+    assert got[0] and got[0]["new"] == "10.20.0.9"
+
+
+def test_a_host_keeping_its_name_under_a_new_domain_is_a_migration():
+    a = hit("ssh root@fleet-1.old.example", "2026-01-01", "a")
+    b = hit("ssh root@fleet-1.new.example", "2026-06-01", "b")
+    assert hints([a, b])[0]["new"] == "fleet-1.new.example"
+
+
+def test_a_distinctive_login_renamed_host_with_shared_context_is_a_migration():
+    a = hit("the history hub: ssh ahub@hub-old.example.com", "2026-01-01", "a")
+    b = hit("history hub rebuilt: ssh ahub@hub-new.example.com", "2026-06-01", "b")
+    assert hints([a, b])[0]["kind"] == "ssh-target"
+
+
+def test_a_personal_login_moving_address_is_still_a_migration():
+    # The README's own example: no shared word, but the login is not a
+    # common one, so the user is enough when an address is involved.
+    a = hit("ssh linuxuser@10.0.0.5", "2026-01-01", "a")
+    b = hit("ssh linuxuser@10.0.0.9", "2026-06-01", "b")
+    assert hints([a, b])[0]["new"] == "10.0.0.9"
+
+
+def test_a_curated_fact_is_never_the_older_side():
+    fact = hit("fleet-1 address: 10.0.0.5 (ssh linuxuser@10.0.0.5)", "2026-01-01", "",
+               role="fact", fact={"subject": "fleet-1 address", "value": "10.0.0.5"})
+    chat = hit("fleet-1 moved? try ssh linuxuser@10.0.0.9", "2026-06-01", "b")
+    assert hints([fact, chat])[0] is None
+
+
+def test_a_newer_fact_can_still_flag_an_older_chat():
+    chat = hit("fleet-1 address is 10.0.0.5", "2026-01-01", "a")
+    fact = hit("fleet-1 address: 10.0.0.9", "2026-06-01", "", role="fact")
+    assert hints([chat, fact])[0]["new"] == "10.0.0.9"
+
+
+def test_version_and_ipv4_drift_are_unchanged():
+    # Same name, new version is still a hint with no shared context needed.
+    a = hit("pinned uvicorn 0.30.1", "2026-01-01", "a")
+    b = hit("uvicorn 0.32.0 fixes it", "2026-06-01", "b")
+    assert hints([a, b])[0]["kind"] == "version"
+
+
 def test_loopback_and_netmask_addresses_are_ignored():
     assert supersede.identifiers("serve on 127.0.0.1 with mask 255.255.255.0 and 0.0.0.0") == []
 

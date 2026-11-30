@@ -11,14 +11,22 @@ different session states a different value for the same thing and does not
 mention the old value at all:
 
 - ``ssh-target``: ``ssh``/``scp``/``rsync``/``sftp`` ... ``user@host`` and
-  ``ssh://user@host``. Same user, different host.
+  ``ssh://user@host``. Same user, different host, and more than the user to
+  go on: a shared distinctive word near the target, or one host's name
+  appearing near the other target ("db1 has a new address: ssh root@10.0.0.9"),
+  or a distinctive user moving to or from a bare address. A common login
+  (root, ubuntu, admin, ec2-user, ...) names nothing by
+  itself, and two differently named hosts are two machines unless the text
+  says otherwise, so ``ssh root@db1`` then ``ssh root@web7`` is not a hint.
 - ``version``: ``name 1.2.3`` / ``name@1.2.3`` / ``name v1.2.3``. Same name,
   different version.
 - ``ipv4`` and ``ssh-key`` (a ``~/.ssh/...`` path): these carry no name of
   their own, so the two hits must also share a distinctive word near the
   identifier ("fleet-1 is at 10.0.0.5" / "fleet-1 moved to 10.0.0.9").
 
-Guards against the usual false positives: two hits from the same session are
+Guards against the usual false positives: a curated fact (role ``fact``) is
+never flagged as the older side (it is the maintained current value, even when
+a newer chat says otherwise); two hits from the same session are
 never compared (one conversation legitimately names several hosts), a newer
 hit that still names the old value is a mention, not a replacement, and loopback,
 unspecified, broadcast and netmask-looking addresses are ignored.
@@ -59,6 +67,14 @@ config here run then just still been out
 _WORD = re.compile(r"[a-z0-9][a-z0-9_.-]*[a-z0-9]|[a-z0-9]", re.IGNORECASE)
 CONTEXT_CHARS = 48
 
+# Logins shared by many machines: on their own they say nothing about which
+# machine is meant. (Your own user name is not on the list: a personal login
+# moving to a new address is the case these hints exist for.)
+_COMMON_USERS = frozenset("""
+root admin administrator ubuntu debian centos fedora ec2-user azureuser
+opc pi git user deploy ops core alpine
+""".split())
+
 
 @dataclass(frozen=True)
 class Identifier:
@@ -87,6 +103,8 @@ def identifiers(text: str) -> list[Identifier]:
     text = text or ""
     found: list[Identifier] = []
     seen: set[tuple] = set()
+    # A common login near an address is no more a clue than "ssh" is.
+    common = _COMMON_USERS
 
     def add(kind, anchor, value, start, end, skip=()):
         key = (kind, anchor, value)
@@ -94,7 +112,7 @@ def identifiers(text: str) -> list[Identifier]:
             return
         seen.add(key)
         found.append(Identifier(kind, anchor, value,
-                                _context(text, start, end, {anchor, value, *skip})))
+                                _context(text, start, end, {anchor, value, *skip, *common})))
 
     for m in _SSH_TARGET.finditer(text):
         user, host = m.group(1).lower(), m.group(2).lower()
@@ -120,9 +138,37 @@ def _mentions(text: str, value: str) -> bool:
     return re.search(pattern, text, re.IGNORECASE) is not None
 
 
+def _is_address(host: str) -> bool:
+    return _IPV4.fullmatch(host) is not None
+
+
+def _host_label(host: str) -> str:
+    """A named host's first label ("db1" for db1.example.com); "" for an
+    address."""
+    return "" if _is_address(host) else host.split(".", 1)[0]
+
+
+def _same_ssh_target(old: Identifier, new: Identifier) -> bool:
+    """Same user is necessary but not enough: see the module docstring."""
+    if old.anchor != new.anchor:
+        return False
+    old_label, new_label = _host_label(old.value), _host_label(new.value)
+    if old_label and old_label == new_label:
+        return True  # fleet-1.old.example -> fleet-1.new.example
+    if (old_label and old_label in new.context) or (new_label and new_label in old.context):
+        return True  # "db1 has a new address: ssh root@10.0.0.9"
+    shared = bool(old.context & new.context)
+    common = old.anchor in _COMMON_USERS
+    if old_label and new_label:
+        return shared and not common  # two different names: two machines
+    return shared or not common
+
+
 def _same_thing(old: Identifier, new: Identifier) -> bool:
     if old.kind != new.kind or old.value == new.value:
         return False
+    if old.kind == "ssh-target":
+        return _same_ssh_target(old, new)
     if old.anchor or new.anchor:
         return old.anchor == new.anchor
     return bool(old.context & new.context)
@@ -158,6 +204,8 @@ def annotate(hits: list[dict]) -> list[dict]:
     for i, hit, when, ids in parsed:
         if not ids or when == float("-inf"):
             continue
+        if hit.get("role") == "fact":
+            continue  # a curated fact is the maintained value, never "older"
         best = None
         for j, other, other_when, other_ids in parsed:
             if j == i or other_when <= when or not other_ids:

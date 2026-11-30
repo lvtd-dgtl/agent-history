@@ -11,6 +11,17 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Fixed
+- "Possibly superseded" hints no longer treat a shared login as the same
+  machine: `ssh root@db1...` then `ssh root@web7...` in another session is
+  not a hint. An ssh target now also needs a shared nearby word, the old
+  host's name near the new target, the same first host label, or a
+  distinctive (not `root`, `ubuntu`, `admin`, `ec2-user`, ...) user moving
+  to or from a bare address. A curated fact is never flagged as the older
+  side. The 0.20.0 notes said default ranking is unchanged, which holds;
+  default *output* is not: the hints are on by default and add a warning
+  line (and `superseded_hint` in JSON/MCP) to a flagged hit.
+
 ## [0.20.1] — 2026-11-26
 
 ### Fixed

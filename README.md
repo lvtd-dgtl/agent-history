@@ -298,8 +298,10 @@ report, including every suspect file.
 Retrieval returns what was said, including things later changed: a host you
 moved off, a default you replaced, a decision you reversed. Both statements
 are in the index, both are genuinely relevant, and the older one can win on
-relevance outright. Four opt-in tools reason over time without summarising
-anything or running a model.
+relevance outright. Four tools reason over time without summarising
+anything or running a model. The window, the half-life and facts are opt-in;
+the superseded hints are on by default, so default output (never ranking)
+gains a warning line on a hit they flag.
 
 **A time window.** `--since` and `--until` keep only chunks inside a range;
 `--as-of` is `--until` by its purpose — *ask the past as it stood then*.
@@ -332,14 +334,19 @@ the same operational identifier and no longer mentions the old one:
     ⚠ possibly superseded: login host 45.76.1.5 -> 100.103.244.8 in a newer statement (#1, 2026-10-11)
 ```
 
-It understands `ssh`/`scp`/`rsync` targets (same user, new host), IPv4
-addresses and `~/.ssh` key files (which must share a distinctive nearby word,
-such as the box's name), and `name 1.2.3` versions. Two hits from one session
-are never compared — one conversation legitimately names several hosts — and
-loopback, netmask and similar addresses are ignored. It is advisory: nothing
-is hidden or reordered, and the same warning reaches injected context, JSON
-(`superseded_hint`), the viewer and MCP. `AGENT_HISTORY_SUPERSEDE_HINTS=0`
-turns it off.
+It understands `ssh`/`scp`/`rsync` targets, IPv4 addresses and `~/.ssh` key
+files (which must share a distinctive nearby word, such as the box's name),
+and `name 1.2.3` versions. An ssh target needs more than the same user: a
+common login (`root`, `ubuntu`, `admin`, `ec2-user`, `deploy`, ...)
+names no machine, so `ssh root@db1` then `ssh root@web7` is not a hint, while
+"db1 has a new address: ssh root@10.0.0.9" is. Two hits from one session
+are never compared — one conversation legitimately names several hosts — a
+curated fact is never flagged as the older side, and loopback, netmask and
+similar addresses are ignored. It is advisory: nothing is hidden or
+reordered. It is **on by default**, so default output is not the same as
+before it existed: a flagged hit gains a warning line, and the same warning
+reaches injected context, JSON (`superseded_hint`), the viewer and MCP.
+`AGENT_HISTORY_SUPERSEDE_HINTS=0` turns it off.
 
 **Curated facts.** A fact is an explicit statement of the current value of
 one thing — the "moved on <date>, use X now" lines a hand-kept memory file
