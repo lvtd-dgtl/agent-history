@@ -11,6 +11,14 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Changed
+- `agent-history sync --sweep` (the README's cron safety net) now also ships
+  the non-Claude harnesses (Codex, OpenCode, Grok, Gemini CLI, T3 Code,
+  Hermes, OpenClaw, docs) through `ship.run` — same lock, redaction, outbox
+  and dedup — when a hub ingest is set and the machine is not a hub. Skipped
+  when none of their files changed since the last successful sweep ship;
+  never on a notify-driven pass. `AGENT_HISTORY_SYNC_SHIP_ALL=0` turns it off.
+
 ### Fixed
 - "Possibly superseded" hints no longer treat a shared login as the same
   machine: `ssh root@db1...` then `ssh root@web7...` in another session is
@@ -21,6 +29,17 @@ they have no corresponding tags.
   side. The 0.20.0 notes said default ranking is unchanged, which holds;
   default *output* is not: the hints are on by default and add a warning
   line (and `superseded_hint` in JSON/MCP) to a flagged hit.
+- `fact set --since 99999999y` (and MCP `history_fact`) is a clear error,
+  not a traceback.
+- `--subagents exclude|only` counts unlabelled older chunks from a
+  `subagents` folder (either separator) as subagent chunks.
+- Merged local+hub (and agent-list, multi-tenant) results pick k and the
+  `--per-session` cap in relevance order, then apply `--sort`: `--sort
+  newest --per-session 1` keeps each session's most relevant hit.
+- The viewer answers `?subagents=bogus` with 400, not 500.
+- `purge --yes` and `notes migrate-records --yes` take the indexing lock
+  (then the backup lock) and back off with exit 1 when it is held.
+- The hook's ship step restores stdout/stderr on KeyboardInterrupt too.
 
 ## [0.20.1] — 2026-11-26
 

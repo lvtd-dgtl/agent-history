@@ -118,6 +118,12 @@ def sync_lock_path() -> Path:
     return data_home() / ".sync.lock"
 
 
+def sweep_ship_stamp_path() -> Path:
+    """Its mtime is when the last successful `sync --sweep` ship of the
+    other agents started; nothing newer means nothing to collect."""
+    return data_home() / ".last-sweep-ship"
+
+
 def sync_stamp_path() -> Path:
     """Its mtime is when the last `sync` pass started (the debounce clock)."""
     return data_home() / ".last-sync"

@@ -40,6 +40,7 @@ import sys
 import urllib.parse
 import uuid
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import adapters, config, redact, sessions, stitch, store, textproc
@@ -413,8 +414,12 @@ def upload(files: list[Path], dest: str, key: str | None) -> bool:
 # ------------------------------------------------------------------------- run
 
 def run(dry_run: bool = False, backfill: bool = False,
-        migrate_only: bool = False) -> int:
+        migrate_only: bool = False, skip: Iterable[str] = ()) -> int:
+    """Ship every local adapter's new records. ``skip`` names adapters to
+    leave out (``sync --sweep`` ships Claude Code itself, incrementally)."""
     from . import trigger
+
+    skip = frozenset(skip)
 
     dest = config.hub_ingest()
     if not dest and not dry_run and not migrate_only:
@@ -422,7 +427,7 @@ def run(dry_run: bool = False, backfill: bool = False,
               "destination such as ahub@host:)", file=sys.stderr)
         return 1
     if dry_run:
-        return _run_locked(dest, True, backfill)
+        return _run_locked(dest, True, backfill, skip)
     config.ensure_data_home()
     with trigger._exclusive(config.ship_lock_path()) as acquired:
         if not acquired:
@@ -437,10 +442,11 @@ def run(dry_run: bool = False, backfill: bool = False,
             finally:
                 state.close()
             return 0
-        return _run_locked(dest, False, backfill)
+        return _run_locked(dest, False, backfill, skip)
 
 
-def _run_locked(dest: str | None, dry_run: bool, backfill: bool) -> int:
+def _run_locked(dest: str | None, dry_run: bool, backfill: bool,
+                skip: frozenset = frozenset()) -> int:
     state = State.open(writable=not dry_run)
     try:
         outbox = config.outbox_dir()
@@ -454,7 +460,7 @@ def _run_locked(dest: str | None, dry_run: bool, backfill: bool) -> int:
             migrate_portable(state)
 
         batches = Batches(state, outbox, dry_run)
-        _collect(batches)
+        _collect(batches, skip)
         watermark = None
         if backfill:
             watermark = _collect_index(batches, state)
@@ -509,11 +515,12 @@ def deliver(state: State, outbox: Path, dest: str | None,
     return ok, done, remaining
 
 
-def _collect(batches: Batches) -> None:
-    """Records from every local adapter. The inbox is excluded: a hub's own
-    queue is other machines' history, not this one's to re-ship."""
+def _collect(batches: Batches, skip: frozenset = frozenset()) -> None:
+    """Records from every local adapter but those in ``skip``. The inbox is
+    excluded: a hub's own queue is other machines' history, not this one's
+    to re-ship."""
     for adapter in adapters.available_adapters():
-        if adapter.name == "inbox":
+        if adapter.name == "inbox" or adapter.name in skip:
             continue
         for record in adapter.records():
             if textproc.is_injection(record.text):

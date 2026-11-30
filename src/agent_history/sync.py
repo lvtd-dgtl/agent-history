@@ -24,7 +24,10 @@ that just changed and starts ``agent-history sync`` detached. The syncer:
 
 ``sync --sweep`` stat()s every transcript and processes the ones that changed
 (cheap), which is what cron runs as the safety net for sessions killed without
-a hook.
+a hook. A sweep also ships the other harnesses (Codex, Grok, Gemini CLI, T3
+Code, Hermes, docs, ...) through ``ship.run`` when a hub ingest is set, so a
+machine whose only timer is the sweep still ships everything; that collect is
+skipped when none of their files changed since the last one.
 """
 from __future__ import annotations
 
@@ -236,11 +239,61 @@ def _pass(entries: list[Path]) -> bool:
             paths.append(Path(text))
     adapter = ClaudeCodeAdapter()
     ok = sync_files(_candidates(adapter, sweep, paths), adapter=adapter)
+    if sweep:
+        # The safety net covers every harness, not only Claude Code. Only on
+        # a sweep: a notify-driven pass is about one Claude transcript, and a
+        # full collect is far too slow to run every few seconds.
+        _ship_other_agents(skip=adapter.name)
     if ok:
         for entry, fp in prints.items():
             if _fingerprint(entry) == fp:   # changed since read: keep it
                 entry.unlink(missing_ok=True)
     return ok
+
+
+def _ship_other_agents(skip: str) -> None:
+    """Ship the non-Claude adapters (Codex, Grok, Gemini CLI, T3 Code,
+    Hermes, docs, ...) through ``ship.run``: the same ship lock, redaction,
+    outbox and hash dedup as `agent-history ship`, so a separate ship timer
+    and this never double-send. Needs a hub ingest; never on a hub. Skipped
+    when none of those agents' files changed since the last successful run
+    and nothing is waiting in the outbox. Never fails the pass: what did not
+    go is retried on the next sweep."""
+    import contextlib
+    import io
+
+    from . import adapters
+
+    if not config.hub_ingest() or config.hub_mode():
+        return
+    if not _flag("AGENT_HISTORY_SYNC_SHIP_ALL"):
+        return
+    others = [a for a in adapters.available_adapters()
+              if a.name not in (skip, "inbox")]
+    if not others:
+        return
+    stamp = config.sweep_ship_stamp_path()
+    try:
+        waiting = any(config.outbox_dir().glob("*.jsonl"))
+    except OSError:
+        waiting = False
+    if not waiting and not trigger._anything_changed(stamp, only=others):
+        return
+    started = time.time()
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = ship.run(skip=(skip,))
+    except Exception as exc:  # noqa: BLE001 - never crash the sync pass
+        _log(f"sweep ship failed: {exc}")
+        return
+    for line in out.getvalue().splitlines():
+        if line.strip():
+            _log(f"sweep {line.strip()}")
+    if code == 0 and "another run is in progress" not in out.getvalue():
+        stamp.touch()
+        os.utime(stamp, (started, started))  # changes during the run count next time
+        config.secure_file(stamp)
 
 
 # ------------------------------------------------------------------ runner

@@ -370,3 +370,125 @@ def test_sync_ships_subagent_and_fork_labels(transcripts, hub, fake_embed):
     [line] = shipped(hub)
     assert (line.get("agent_id"), line.get("agent_type"), line.get("sidechain")) == (
         "a74d", "job-researcher", True)
+
+
+# ------------------------------------------------- sweeps ship every harness
+
+GH_TOKEN = "".join(["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"])
+
+
+class FakeGrok:
+    """A non-Claude harness: one session file whose records ship."""
+    name = "grok"
+
+    def __init__(self, path):
+        self.path = path
+        self.reads = 0
+
+    def available(self):
+        return True
+
+    def roots(self):
+        return [self.path]
+
+    def records(self):
+        from agent_history.adapters import Record
+
+        self.reads += 1
+        for n, line in enumerate(self.path.read_text().splitlines()):
+            yield Record(agent="grok", origin=str(self.path), session_id="g1",
+                         cwd="C:\\Users\\d\\proj", timestamp=f"2026-11-0{n + 1}T00:00:00Z",
+                         role="user", text=line)
+
+
+@pytest.fixture
+def grok(tmp_path, monkeypatch):
+    from agent_history import adapters
+
+    path = tmp_path / "grok" / "session.txt"
+    path.parent.mkdir()
+    path.write_text(f"grok said {LONG % 1} with token {GH_TOKEN}\n")
+    fake = FakeGrok(path)
+    real = adapters.available_adapters
+
+    def available():
+        return [a for a in real() if a.name == "claude-code"] + [fake]
+
+    monkeypatch.setattr(adapters, "available_adapters", available)
+    return fake
+
+
+def test_a_sweep_ships_other_harnesses_redacted(transcripts, hub, grok, fake_embed):
+    transcripts("p", "s", [msg("user", LONG % 1)])
+    assert sync.run(sweep=True, once=True) == 0
+    sent = shipped(hub)
+    by_agent = {r["agent"]: r for r in sent}
+    assert set(by_agent) == {"claude-code", "grok"}
+    assert GH_TOKEN not in json.dumps(sent), "redacted before the outbox"
+    assert len([r for r in sent if r["agent"] == "claude-code"]) == 1, \
+        "Claude Code is shipped once, by the incremental path"
+    assert by_agent["grok"]["cwd"] == "C:\\Users\\d\\proj", "Windows paths go as they are"
+
+
+def test_a_second_sweep_sends_no_duplicates_and_skips_an_unchanged_collect(
+        transcripts, hub, grok, fake_embed):
+    transcripts("p", "s", [msg("user", LONG % 1)])
+    assert sync.run(sweep=True, once=True) == 0
+    reads = grok.reads
+    assert sync.run(sweep=True, once=True) == 0
+    assert len(shipped(hub)) == 2
+    assert grok.reads == reads, "nothing changed: no full collect"
+    with grok.path.open("a") as fh:
+        fh.write("a second grok line that is long enough to be worth shipping\n")
+    import os
+    later = time.time() + 5
+    os.utime(grok.path, (later, later))
+    assert sync.run(sweep=True, once=True) == 0
+    assert grok.reads == reads + 1
+    assert len([r for r in shipped(hub) if r["agent"] == "grok"]) == 2, "only the new line"
+
+
+def test_a_notify_pass_does_not_collect_other_harnesses(transcripts, hub, grok,
+                                                        fake_embed, monkeypatch):
+    monkeypatch.setenv("AGENT_HISTORY_SYNC_INTERVAL", "0")
+    path = transcripts("p", "s", [msg("user", LONG % 1)])
+    notify.notify({"transcript_path": str(path)}, start=False)
+    real = ship.run
+    calls = []
+    monkeypatch.setattr(ship, "run", lambda **kw: calls.append(kw) or real(**kw))
+    assert sync.run(once=True) == 0
+    assert calls == [], "no full collect on a notify-driven pass"
+    # (grok.records may be read once by ship.migrate_portable, the one-time
+    # ship.db upgrade every sync pass runs; that ships nothing.)
+    assert {r["agent"] for r in shipped(hub)} == {"claude-code"}
+
+
+def test_hub_mode_never_ships_from_a_sweep(transcripts, hub, grok, fake_embed,
+                                           monkeypatch):
+    monkeypatch.setenv("AGENT_HISTORY_HUB", "1")
+    calls = []
+    monkeypatch.setattr(ship, "run", lambda **kw: calls.append(kw) or 0)
+    sync._ship_other_agents(skip="claude-code")
+    assert calls == [] and grok.reads == 0 and shipped(hub) == []
+
+
+def test_no_hub_ingest_means_no_sweep_ship(transcripts, grok, fake_embed, monkeypatch):
+    monkeypatch.delenv("AGENT_HISTORY_HUB_INGEST", raising=False)
+    calls = []
+    monkeypatch.setattr(ship, "run", lambda **kw: calls.append(kw) or 0)
+    transcripts("p", "s", [msg("user", LONG % 1)])
+    assert sync.run(sweep=True, once=True) == 0
+    assert calls == []
+
+
+def test_a_down_hub_keeps_other_harnesses_queued_for_the_next_sweep(
+        transcripts, hub, hub_up, grok, fake_embed):
+    hub_up["ok"] = False
+    transcripts("p", "s", [msg("user", LONG % 1)])
+    assert sync.run(sweep=True, once=True) in (0, 1)
+    assert shipped(hub) == []
+    assert not config.sweep_ship_stamp_path().exists(), "a failed ship is not stamped"
+    hub_up["ok"] = True
+    assert sync.run(sweep=True, once=True) == 0
+    agents = sorted(r["agent"] for r in shipped(hub))
+    assert agents == ["claude-code", "grok"], "each record exactly once"

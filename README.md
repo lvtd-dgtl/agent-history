@@ -747,6 +747,18 @@ cron safety net for sessions killed without a hook:
 */5 * * * * (set -a; . $HOME/.config/agent-history/env; set +a; agent-history sync --sweep --once) >> $HOME/.local/share/agent-history/sync.log 2>&1
 ```
 
+The hooks and the notify-driven passes cover Claude Code only. A `--sweep`
+pass also ships every other harness on the machine (Codex, OpenCode, Grok,
+Gemini CLI, T3 Code / Antigravity, Hermes, OpenClaw, docs) through the same
+path as `agent-history ship` — ship lock, redaction, outbox, no duplicates —
+so the sweep alone is enough to keep a machine's whole history flowing to the
+hub. It needs `AGENT_HISTORY_HUB_INGEST`, never runs on a hub, and skips that
+collect when none of those harnesses' files changed since its last successful
+run (a full collect can cost tens of seconds of CPU on a busy machine).
+`AGENT_HISTORY_SYNC_SHIP_ALL=0` leaves the other harnesses to your own
+`agent-history ship` timer. The sweep ships; it does not index those other
+harnesses locally — the hourly `trigger cron --if-changed` above does that.
+
 Shipped records are keyed by session id + timestamp + role + text, not by file
 path, so moving a transcript between `~/.claude/projects/<dir>/` folders
 re-sends and re-indexes nothing. After upgrading, run

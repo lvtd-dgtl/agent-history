@@ -103,8 +103,9 @@ def _exclusive(path: Path, timeout: int = LOCK_TIMEOUT):
 
 # ------------------------------------------------------------- change detection
 
-def _anything_changed(stamp: Path) -> bool:
-    """Whether any transcript is newer than the last run's stamp."""
+def _anything_changed(stamp: Path, only: list | None = None) -> bool:
+    """Whether any transcript is newer than the last run's stamp. ``only``
+    limits the look to those adapters (default: every available one)."""
     if not stamp.exists():
         return True
     if config.hub_mode():
@@ -119,7 +120,7 @@ def _anything_changed(stamp: Path) -> bool:
     since = stamp.stat().st_mtime
     from . import adapters
 
-    for adapter in adapters.available_adapters():
+    for adapter in (adapters.available_adapters() if only is None else only):
         # A queue (the hub inbox) has no "newer than the stamp": unread
         # batches are the change, and stay one until they are retired.
         pending = getattr(adapter, "has_pending", None)
