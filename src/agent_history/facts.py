@@ -107,13 +107,18 @@ def build(subject: str, predicate: str, value: str | None, *,
                  else (time.time() if now is None else now))
     except timeaxis.TimeError as exc:
         raise FactError(str(exc)) from None
+    try:
+        valid_from = timeaxis.iso(start)
+    except (ValueError, OverflowError, OSError):
+        # A span such as 99999999y parses but lands before year 1.
+        raise FactError(f"since is out of range: {since!r}") from None
     return {
         "format": FORMAT,
         "fact_id": "fact-" + uuid.uuid4().hex[:20],
         "subject": subject,
         "predicate": predicate,
         "value": value,
-        "valid_from": timeaxis.iso(start),
+        "valid_from": valid_from,
         "created_at": _now_iso(),
         "source": _clean(source, "source", MAX_FIELD, required=False),
         "scope": _clean(scope, "scope", MAX_FIELD, required=False),

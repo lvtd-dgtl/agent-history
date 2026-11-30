@@ -72,13 +72,16 @@ def test_history_fact_input_rules(hub):  # noqa: F811
                                                        "value": "c", "retire": True})
         bad_date = await client.call_tool("history_fact", {
             "subject": "a", "predicate": "b", "value": "c", "since": "whenever"})
+        far = await client.call_tool("history_fact", {
+            "subject": "a", "predicate": "b", "value": "c", "since": "99999999y"})
         retire = await client.call_tool("history_fact", {
             "subject": "a", "predicate": "b", "retire": True})
-        return neither, both, bad_date, retire
+        return neither, both, bad_date, far, retire
 
-    neither, both, bad_date, retire = run_calls(hub["tokens"]["write"], write)
+    neither, both, bad_date, far, retire = run_calls(hub["tokens"]["write"], write)
     assert neither.is_error and "value is required" in text_of(neither)
     assert both.is_error and bad_date.is_error
+    assert far.is_error and "out of range" in text_of(far)
     assert data(retire)["value"] is None
 
 

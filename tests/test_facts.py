@@ -95,6 +95,14 @@ def test_bad_input_is_refused(capsys):
     capsys.readouterr()
 
 
+@pytest.mark.parametrize("since", ["99999999y", "9999999999999d"])
+def test_an_out_of_range_since_is_a_clear_error(since, capsys):
+    with pytest.raises(facts.FactError, match="out of range"):
+        facts.build("s", "p", "v", since=since)
+    assert fact_cli("set", "s", "p", "v", "--since", since) == 1
+    assert "out of range" in capsys.readouterr().err
+
+
 def test_forget_previews_then_deletes(capsys):
     fact_cli("set", "secret-box", "root password", "hunter2")
     capsys.readouterr()
