@@ -241,6 +241,10 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     per_session = _positive_param(params, "per_session")
                     min_chars = _positive_param(params, "min_chars", floor=0) or 0
+                    subagents = params.get("subagents") or "include"
+                    if subagents not in store.SUBAGENT_MODES:
+                        raise ValueError("subagents must be one of "
+                                         + ", ".join(store.SUBAGENT_MODES))
                 except ValueError as exc:
                     self._send(400, str(exc).encode("utf-8"), "text/plain; charset=utf-8")
                     return
@@ -256,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
                     roles=[params["role"]] if params.get("role") else None,
                     exclude_agent=([params["exclude_agent"]]
                                    if params.get("exclude_agent") else None),
-                    subagents=params.get("subagents", "include"),
+                    subagents=subagents,
                     min_chars=min_chars,
                     per_session=per_session,
                 ))

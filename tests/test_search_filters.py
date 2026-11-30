@@ -332,6 +332,31 @@ def test_viewer_refuses_a_per_session_below_one(indexed):
         server.server_close()
 
 
+def test_viewer_refuses_an_unknown_subagents_mode(indexed):
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from agent_history import viewer
+
+    server = ThreadingHTTPServer((viewer.HOST, 0), viewer.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+        for value in ("bogus", "ONLY", "1"):
+            conn.request("GET", f"/api/search?q=deploy&mode=text&subagents={value}")
+            resp = conn.getresponse()
+            assert resp.status == 400 and b"subagents" in resp.read()
+        for value in ("only", "exclude", "include", ""):
+            conn.request("GET", f"/api/search?q=deploy&mode=text&subagents={value}")
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # --- agent lists against a hub -----------------------------------------------------
 
 def _old_hub(monkeypatch, calls):
