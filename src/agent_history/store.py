@@ -43,11 +43,21 @@ class Filters:
         if self.roles and (row[5] or "") not in self.roles:
             return False
         if self.subagents != "include":
-            # A subagent chunk: flagged sidechain, or labelled with its agent id.
-            sub = bool(row[11]) or bool(row[9])
+            # A subagent chunk: flagged sidechain, labelled with its agent id,
+            # or (indexed before labels existed) read from a subagents folder.
+            sub = bool(row[11]) or bool(row[9]) or subagent_origin(row[1])
             if sub != (self.subagents == "only"):
                 return False
         return not self.min_chars or len(row[6] or "") >= self.min_chars
+
+
+def subagent_origin(origin: str | None) -> bool:
+    """Whether a transcript path sits in a ``subagents`` folder — the same
+    rule as `_PSEUDO_SESSION` (either separator, a whole path segment, ASCII
+    case ignored as SQLite's LIKE does), so a parent whose project path
+    merely contains the word is not a subagent."""
+    folded = (origin or "").lower()
+    return "/subagents/" in folded or "\\subagents\\" in folded
 
 
 def agent_set(agent: str | None) -> set[str]:

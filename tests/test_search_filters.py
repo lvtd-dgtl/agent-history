@@ -68,6 +68,45 @@ def test_subagents_exclude_only_and_include(indexed):
     assert len(hits(subagents="exclude")) + len(only) == len(every)
 
 
+@pytest.mark.parametrize("origin", [
+    "/h/.claude/projects/-w/parent/subagents/agent-a1.jsonl",
+    "C:\\Users\\d\\.claude\\projects\\C--w\\parent\\subagents\\agent-a1.jsonl",
+])
+def test_unlabelled_older_subagent_chunks_count_as_subagents(fake_embed, origin):
+    # Indexed before sidechain/agent_id existed (or never relabelled): only
+    # the origin's subagents folder says what the chunk is.
+    db, _ = store.open_for_write()
+    text = f"older subagent output: {TOPIC} after the schema check"
+    store.insert_chunk(
+        db, agent="claude-code", origin=origin, session_id="parent", cwd="/w",
+        timestamp="2026-06-01T00:00:00Z", role="assistant", text=text,
+        content_hash=hashlib.sha256(text.encode()).hexdigest(), vector=embed.embed(text))
+    db.commit()
+    parent = f"parent chat: {TOPIC} in the subagents repo"
+    store.insert_chunk(
+        db, agent="claude-code",
+        # A parent whose project path merely contains the word.
+        origin="/h/.claude/projects/-home-d-subagents/parent.jsonl",
+        session_id="parent", cwd="/home/d/subagents", timestamp="2026-06-01T00:00:00Z",
+        role="assistant", text=parent,
+        content_hash=hashlib.sha256(parent.encode()).hexdigest(), vector=embed.embed(parent))
+    db.commit()
+    db.close()
+    excluded = [r["text"] for r in hits(subagents="exclude")]
+    only = [r["text"] for r in hits(subagents="only")]
+    assert text in only and text not in excluded
+    assert parent in excluded and parent not in only
+
+
+def test_subagent_origin_rule_matches_whole_segments_only():
+    assert store.subagent_origin("/a/s/subagents/agent-1.jsonl")
+    assert store.subagent_origin("C:\\a\\s\\Subagents\\agent-1.jsonl")
+    assert not store.subagent_origin("/h/.claude/projects/-home-d-subagents/x.jsonl")
+    assert not store.subagent_origin("/home/d/subagents-tools/x.jsonl")
+    assert not store.subagent_origin("")
+    assert not store.subagent_origin(None)
+
+
 def test_roles_take_lists_and_commas(indexed):
     assert {r["role"] for r in hits(roles=["user"])} == {"user"}
     assert {r["role"] for r in hits(roles=["assistant,doc"])} == {"assistant", "doc"}
