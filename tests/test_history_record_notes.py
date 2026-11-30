@@ -336,3 +336,25 @@ def test_an_empty_agent_list_keeps_records(hub):  # noqa: F811
     empty = data(read(hub, "history_recall", {**q, "agent": ","}))["results"]
     assert any(h["session_id"] == out["session"] for h in empty)
     assert [h["session_id"] for h in empty] == [h["session_id"] for h in plain]
+
+
+def test_migrate_records_backs_off_while_an_index_run_holds_the_lock(hub, monkeypatch,  # noqa: F811
+                                                                      capsys):
+    from agent_history import trigger
+
+    seed_old_records(hub)
+    monkeypatch.setattr(trigger, "LOCK_TIMEOUT", 1)
+    with config.tenant_home("kim"):
+        with trigger._exclusive(config.lock_path()) as held:
+            assert held
+            assert cli.main(["notes", "migrate-records", "--yes"]) == 1
+            # The dry run only reads, so it still answers under the lock.
+            assert cli.main(["notes", "migrate-records"]) == 0
+        assert not notes.db_path().exists() or not notes.search("long migration",
+                                                                 mode="text")
+        assert not list(config.data_home().glob("migrate-records-*.jsonl"))
+    assert "another indexing run holds the lock; retry shortly" in capsys.readouterr().err
+    assert chunks_like("chat record") == 2, "the index is unchanged"
+    with config.tenant_home("kim"):
+        assert cli.main(["notes", "migrate-records", "--yes"]) == 0
+    assert chunks_like("chat record") == 0

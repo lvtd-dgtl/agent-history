@@ -85,3 +85,32 @@ def test_fts_no_longer_matches_purged_text(populated):
     store.purge(populated, rows)
     assert store.text_query(populated, "sensitive detail", 5) == []
     assert len(store.text_query(populated, "marketing", 5)) == 1
+
+
+# --- the indexing lock (review of #74) -------------------------------------------
+
+def test_purge_yes_backs_off_while_an_index_run_holds_the_lock(populated, monkeypatch, capsys):
+    from agent_history import cli, config, trigger
+
+    monkeypatch.setattr(trigger, "LOCK_TIMEOUT", 1)
+    before = counts(populated)
+    with trigger._exclusive(config.lock_path()) as held:
+        assert held
+        assert cli.main(["purge", "--cwd", "/clients/cui", "--yes"]) == 1
+    assert "another indexing run holds the lock; retry shortly" in capsys.readouterr().err
+    assert counts(populated) == before, "nothing deleted under someone else's lock"
+    assert not list(config.data_home().glob("backups/*")), "no backup made either"
+    # Free again: the same command goes through, and releases the lock after.
+    assert cli.main(["purge", "--cwd", "/clients/cui", "--yes"]) == 0
+    assert counts(populated) == (1, 1)
+    with trigger._exclusive(config.lock_path()) as held:
+        assert held, "purge released the indexing lock"
+
+
+def test_purge_preview_needs_no_lock(populated, monkeypatch, capsys):
+    from agent_history import cli, config, trigger
+
+    monkeypatch.setattr(trigger, "LOCK_TIMEOUT", 1)
+    with trigger._exclusive(config.lock_path()):
+        assert cli.main(["purge", "--cwd", "/clients/cui"]) == 0
+    assert "would delete 3 chunk(s)" in capsys.readouterr().out

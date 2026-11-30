@@ -1279,6 +1279,22 @@ def migrate_records(apply: bool = False) -> int:
     if not config.db_path().exists():
         print("migrate-records: no transcript index here", file=sys.stderr)
         return 1
+    if not apply:
+        return _migrate_records(apply)
+    from . import trigger
+
+    # Like scrub and relabel: the indexing lock first, then the backup's.
+    with trigger._exclusive(config.lock_path(), timeout=trigger.LOCK_TIMEOUT) as acquired:
+        if not acquired:
+            print("another indexing run holds the lock; retry shortly",
+                  file=sys.stderr)
+            return 1
+        return _migrate_records(apply)
+
+
+def _migrate_records(apply: bool) -> int:
+    from . import store
+
     db = store.open_for_maintenance()
     try:
         rows = db.execute(

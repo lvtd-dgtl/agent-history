@@ -814,10 +814,22 @@ def _cmd_purge(args) -> int:
     if not rows:
         print("purged 0 chunk(s): nothing matched.")
         return 0
-    from . import backup
+    from . import backup, trigger
 
-    with backup.guarded("purge", erases=True):
-        removed = store.purge(db, rows)
+    # Like scrub and relabel: the indexing lock first (a hook inserting
+    # mid-delete must not race it), then the backup's own lock.
+    with trigger._exclusive(config.lock_path(), timeout=trigger.LOCK_TIMEOUT) as acquired:
+        if not acquired:
+            print("another indexing run holds the lock; retry shortly",
+                  file=sys.stderr)
+            return 1
+        # What matches now, under the lock: an index run may have added
+        # matching chunks since the count above.
+        rows = store.purge_targets(
+            db, cwd=args.cwd, session=args.session, agent=args.agent,
+            everything=args.everything)
+        with backup.guarded("purge", erases=True):
+            removed = store.purge(db, rows)
     print(f"purged {removed} chunk(s) — deleted from the index.")
     return 0
 
