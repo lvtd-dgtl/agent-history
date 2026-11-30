@@ -107,3 +107,35 @@ def test_log_and_stamp_are_owner_only(transcripts, fake_embed):
     trigger.run("TestHook", foreground=True)
     assert config.log_path().stat().st_mode & 0o777 == 0o600
     assert config.stamp_path().stat().st_mode & 0o777 == 0o600
+
+
+def test_ship_logged_restores_the_streams_on_keyboard_interrupt(tmp_path, monkeypatch):
+    import sys
+
+    from agent_history import facts, ship
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ship, "run", interrupted)
+    monkeypatch.setattr(facts, "ship_outbox", lambda: None)
+    before = sys.stdout, sys.stderr
+    with pytest.raises(KeyboardInterrupt):
+        trigger._ship_logged(tmp_path / "trigger.log")
+    assert (sys.stdout, sys.stderr) == before
+
+
+def test_ship_logged_restores_the_streams_when_facts_are_interrupted(tmp_path, monkeypatch):
+    import sys
+
+    from agent_history import facts, ship
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ship, "run", lambda: 0)
+    monkeypatch.setattr(facts, "ship_outbox", interrupted)
+    before = sys.stdout, sys.stderr
+    with pytest.raises(KeyboardInterrupt):
+        trigger._ship_logged(tmp_path / "trigger.log")
+    assert (sys.stdout, sys.stderr) == before

@@ -234,16 +234,17 @@ def _ship_logged(log: Path) -> None:
     with open(log, "a", encoding="utf-8") as handle:
         original = sys.stdout, sys.stderr
         sys.stdout = sys.stderr = handle
-        try:
-            ship.run()
-        except Exception as exc:  # noqa: BLE001 - a hook must never crash loudly
-            handle.write(f"ship failed: {exc}\n")
-        try:
-            from . import facts
+        try:  # restore the streams on anything, KeyboardInterrupt included
+            try:
+                ship.run()
+            except Exception as exc:  # noqa: BLE001 - a hook must never crash loudly
+                handle.write(f"ship failed: {exc}\n")
+            try:
+                from . import facts
 
-            facts.ship_outbox()  # facts that could not go when they were set
-        except Exception as exc:  # noqa: BLE001
-            handle.write(f"facts ship failed: {exc}\n")
+                facts.ship_outbox()  # facts that could not go when they were set
+            except Exception as exc:  # noqa: BLE001
+                handle.write(f"facts ship failed: {exc}\n")
         finally:
             sys.stdout, sys.stderr = original
     config.secure_file(log)
