@@ -347,10 +347,26 @@ def run(
             return 1
         return emit(hub, full=full, as_json=as_json)
 
-    results = search_rows(query, **options)
     if side == "both":
-        results = _merge_hub(query, results, full=full, tenant=tenant, **options)
+        # Fusion picks hits in relevance order; the requested sort is
+        # applied to what it keeps (see fuse).
+        ask = for_fusion(options)
+        results = search_rows(query, **ask)
+        results = _merge_hub(query, results, full=full, tenant=tenant,
+                             **{**ask, "sort": sort})
+        return emit(results, full=full, as_json=as_json)
+    results = search_rows(query, **options)
     return emit(results, full=full, as_json=as_json)
+
+
+def for_fusion(options: dict) -> dict:
+    """``options`` for one list that ``fuse`` will merge: relevance order,
+    so the k hits (and a per-session cap) are chosen by relevance whatever
+    the final sort. Recency weighting applies only to a relevance sort, as
+    in a single list. Unchanged for a relevance sort."""
+    if options.get("sort", "relevance") == "relevance":
+        return options
+    return {**options, "sort": "relevance", "recency": None}
 
 
 def emit(results: list[dict], *, full: bool, as_json: bool) -> int:
@@ -403,11 +419,15 @@ def _merge_hub(query: str, local: list[dict], *, full: bool, k: int,
     """
     skip = [*(exclude_machine or ()), config.machine_id()]
     try:
-        hub = _hub_results(query, k=k, exclude_machine=skip, sort=sort, full=full,
-                           tenant=tenant, **options)
+        hub = _hub_results(query, k=k, exclude_machine=skip, sort="relevance",
+                           full=full, tenant=tenant,
+                           **({**options, "recency": None} if sort != "relevance"
+                              else options))
     except remote.RemoteError as exc:
         print(f"warning: hub unavailable ({exc}); showing local results only",
               file=sys.stderr)
+        if sort != "relevance":  # local came in relevance order (for_fusion)
+            return _order([r for r in local if r.get("role") != facts.ROLE], sort)
         return local
 
     return fuse([local, hub], sort=sort, k=k, per_session=options.get("per_session"))
@@ -423,8 +443,11 @@ def _hub_results(query: str, *, agent: str | None, k: int, sort: str,
     by rank. Raises remote.RemoteError.
     """
     agents = sorted(store.agent_set(agent)) or [None]
+    if len(agents) > 1 and sort != "relevance":
+        options = {**options, "recency": None}  # see for_fusion
+    asked = sort if len(agents) == 1 else "relevance"
     lists = [[_with_profile({**_HUB_DEFAULTS, **row}) for row in remote.query_json(
-                 remote.search_args(query, agent=name, k=k, sort=sort,
+                 remote.search_args(query, agent=name, k=k, sort=asked,
                                     per_session=per_session, as_json=True, **options))]
              for name in agents]
     if len(lists) == 1:
@@ -445,7 +468,13 @@ def fuse(lists: list[list[dict]], *, sort: str, k: int,
          per_session: int | None = None) -> list[dict]:
     """Interleave independently ranked result lists by reciprocal-rank
     fusion: each hit scores 1/(60+rank) in its own list, equal ranks fall to
-    the newer chunk, and repeats are dropped."""
+    the newer chunk, and repeats are dropped.
+
+    The lists are expected in relevance order (``for_fusion``). The k hits
+    and a per-session cap are chosen in that order, and only then is
+    ``sort`` applied, as search_rows does for one list — so ``--sort newest
+    --per-session 1`` keeps each session's most relevant hit, not its
+    newest. A non-relevance sort carries no facts, as in one list."""
     seen: set[tuple] = set()
     fused: list[dict] = []
     for results in lists:
@@ -457,12 +486,14 @@ def fuse(lists: list[list[dict]], *, sort: str, k: int,
                 seen.add(key)
                 fused.append(result)
     fused = facts.reconcile(fused)
-    ordered = _order(fused, sort)
+    ordered = _order(fused, "relevance")
     if per_session:
         ordered = cap_per_session(ordered, per_session)
+    kept = [r for r in ordered if r.get("role") != facts.ROLE][:k]
+    if sort != "relevance":
+        return _order(kept, sort)
     # Curated facts lead, above the k transcript hits, as in each list alone.
-    return ([r for r in ordered if r.get("role") == facts.ROLE]
-            + [r for r in ordered if r.get("role") != facts.ROLE][:k])
+    return [r for r in ordered if r.get("role") == facts.ROLE] + kept
 
 
 _HUB_DEFAULTS = {"agent": "?", "file": "", "session_id": "",

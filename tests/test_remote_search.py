@@ -278,3 +278,105 @@ def test_serve_ssh_does_not_read_the_env_file(monkeypatch, tmp_path):
     monkeypatch.setattr(serve_ssh, "run", lambda tenants: 0)
     assert cli.main(["serve-ssh"]) == 0
     assert config.remote_url() is None
+
+
+# --- fusion: cap and pick in relevance order, then sort (review of #71) ----------
+
+def _row(text, session, ts, machine="testbox"):
+    return {"agent": "claude-code", "file": f"/t/{session}.jsonl", "session_id": session,
+            "session_uid": None, "cwd": "/w", "timestamp": ts, "role": "assistant",
+            "text": text, "machine": machine, "distance": None, "score": None}
+
+
+def _old_fuse(lists, *, sort, k, per_session=None):
+    """fuse() as it was before the fix, for the default-output guard."""
+    from agent_history import facts
+    seen, fused = set(), []
+    for results in lists:
+        for rank, result in enumerate(results):
+            result = {**result, "score": 1.0 / (60 + rank)}
+            key = (result["file"], result["session_id"], result["timestamp"],
+                   result["text"][:200], result.get("tenant"))
+            if key not in seen:
+                seen.add(key)
+                fused.append(result)
+    fused = facts.reconcile(fused)
+    ordered = search._order(fused, sort)
+    if per_session:
+        ordered = search.cap_per_session(ordered, per_session)
+    return ([r for r in ordered if r.get("role") == facts.ROLE]
+            + [r for r in ordered if r.get("role") != facts.ROLE][:k])
+
+
+def _two_lists():
+    local = [_row("best local answer", "a", "2026-01-01T00:00:00Z"),
+             _row("second local", "b", "2026-02-01T00:00:00Z"),
+             _row("weak but newest in a", "a", "2026-09-01T00:00:00Z")]
+    hub = [_row("best hub answer", "h", "2026-03-01T00:00:00Z", machine="server"),
+           _row("weak but newest in h", "h", "2026-10-01T00:00:00Z", machine="server")]
+    return local, hub
+
+
+def test_fuse_newest_per_session_keeps_the_most_relevant_hit_per_session():
+    local, hub = _two_lists()
+    got = search.fuse([local, hub], sort="newest", k=10, per_session=1)
+    texts = [r["text"] for r in got]
+    assert "best local answer" in texts and "best hub answer" in texts
+    assert "weak but newest in a" not in texts and "weak but newest in h" not in texts
+    assert texts == ["best hub answer", "second local", "best local answer"], \
+        "what is kept is then shown newest first"
+
+
+def test_fuse_newest_picks_the_k_most_relevant_then_sorts():
+    local, hub = _two_lists()
+    got = search.fuse([local, hub], sort="newest", k=2)
+    assert [r["text"] for r in got] == ["best hub answer", "best local answer"]
+
+
+def test_fuse_default_output_is_unchanged():
+    local, hub = _two_lists()
+    for per_session in (None,):
+        new = search.fuse([local, hub], sort="relevance", k=4, per_session=per_session)
+        old = _old_fuse([local, hub], sort="relevance", k=4, per_session=per_session)
+        assert json.dumps(new) == json.dumps(old)
+    # relevance with a cap was already chosen in relevance order
+    assert (json.dumps(search.fuse([local, hub], sort="relevance", k=4, per_session=1))
+            == json.dumps(_old_fuse([local, hub], sort="relevance", k=4, per_session=1)))
+
+
+def test_merged_newest_search_asks_the_hub_for_relevance(ssh, local_index, capsys):
+    ssh.answer = Done(json.dumps([
+        hub_hit("hub best deploy pipeline notes", ts="2026-01-02T00:00:00Z"),
+        hub_hit("hub newer weaker deploy pipeline", ts="2026-05-02T00:00:00Z"),
+    ]))
+    assert search.run("deploy pipeline", mode="text", sort="newest", per_session=1,
+                      as_json=True) == 0
+    rows = json.loads(capsys.readouterr().out)
+    texts = [r["text"] for r in rows]
+    assert "hub best deploy pipeline notes" in texts
+    assert "hub newer weaker deploy pipeline" not in texts
+    stamps = [r["timestamp"] for r in rows]
+    assert stamps == sorted(stamps, reverse=True)
+    sent = shlex.split(ssh[0]["argv"][-1])
+    assert sent[sent.index("--sort") + 1] == "relevance"
+
+
+def test_merged_default_search_output_is_byte_identical(ssh, local_index, capsys):
+    hub = [hub_hit("hub first deploy pipeline notes", ts="2025-12-01T00:00:00Z"),
+           hub_hit("hub second deploy pipeline notes", ts="2025-12-01T00:00:00Z")]
+    ssh.answer = Done(json.dumps(hub))
+    local = search.search_rows("deploy pipeline", mode="text", k=8)
+    hub_rows = [search._with_profile({**search._HUB_DEFAULTS, **h}) for h in hub]
+    expected = search.supersede.annotate(_old_fuse([local, hub_rows], sort="relevance", k=8))
+    capsys.readouterr()
+    assert search.run("deploy pipeline", mode="text", as_json=True) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got == [search._trim(dict(r), False) for r in json.loads(json.dumps(expected))]
+
+
+def test_hub_down_newest_search_still_sorts_local_newest(ssh, local_index, capsys):
+    ssh.answer = Done("", returncode=255, stderr="ssh: connect: refused\n")
+    assert search.run("deploy pipeline", mode="text", sort="newest", as_json=True) == 0
+    rows = json.loads(capsys.readouterr().out)
+    stamps = [r["timestamp"] for r in rows]
+    assert stamps == sorted(stamps, reverse=True)

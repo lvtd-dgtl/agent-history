@@ -116,6 +116,8 @@ def _search(args, scope: list[str]) -> int:
                    recency=half_life, roles=args.roles,
                    exclude_agent=args.exclude_agent, subagents=args.subagents,
                    min_chars=args.min_chars, per_session=args.per_session)
+    if len(scope) > 1:
+        options = search.for_fusion(options)  # fuse applies args.sort
     lists = []
     for tenant in scope:
         with config.tenant_home(tenant):
