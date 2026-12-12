@@ -26,6 +26,24 @@ every writer waits up to ``store.BUSY_TIMEOUT`` for that rather than failing.
 three views of the chunks (rows, full-text, vectors) disagreeing, and any
 table that has fewer rows than the backup recorded.
 
+On a hub the backup also holds the inbox (``$AGENT_HISTORY_INBOX``): the
+batches not yet indexed, with their notes and facts. Only a backup made by
+hand copies the ``.processed`` archive (it grows without bound); every
+backup lists it in the manifest's ``processed`` by name. The manifest's
+``contents`` lists every file that is not a store (inbox, outboxes, token
+file) with its size and SHA-256, and ``verify`` checks them all. ``restore``
+refuses, before writing anything, a backup that fails ``verify``, a store
+recording a vector format this version does not write, or a backup holding
+an inbox when no inbox is configured or the configured one is not the
+backup's (``--inbox`` names where its files go instead). It puts missing
+inbox files back (pending batches are indexed on the next run), moves
+batches indexed after the backup out of ``.processed`` to be indexed again,
+never restores the token file, and then marks the data home as needing
+re-pairing: on a hub or over HTTP ``mcp serve`` refuses to start until an
+operator has re-issued or checked the tokens and machine pairings and run
+``agent-history backup confirm-pairing`` (local stdio serving only warns).
+Run as root, what it creates in the inbox takes the inbox's owner.
+
 If a backup cannot be made (no space, unreadable store) the operation that
 asked for it does not run: losing the safety net is never silent. Set
 ``AGENT_HISTORY_AUTO_BACKUP=0`` to run without one, for example to erase data
@@ -43,6 +61,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -56,10 +75,13 @@ STAMP = ".written-by"
 PARTIAL = ".partial-"
 IN_USE = ".in-use"          # in a backup an operation still depends on
 IN_USE_HOURS = 24           # after which a pin left by a crash no longer counts
+INBOX = "inbox"             # a hub's inbox, inside a backup
+PAIRING_MARKER = ".restored-needs-pairing"
 DEFAULT_KEEP = 5            # backups made before an operation, per data home
 UPGRADE_KEEP = 2            # backups made before a new version's first write
 SPACE_MARGIN = 64 * 2**20   # free space to leave beyond the copy itself
 LOCK_TIMEOUT = 600          # seconds to wait for another backup
+PROCESSED = ".processed"   # the inbox's archive of indexed batches
 TOKEN_FILE = "mcp-tokens.json"
 OUTBOXES = ("outbox", "facts-outbox", "notes-outbox")
 
@@ -289,28 +311,197 @@ def _copy_db(src: Path, dst: Path) -> None:
     config.secure_file(dst)
 
 
-def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False) -> int:
+def _as_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _adopt(path: Path, like: Path, *, directory: bool) -> None:
+    """Run as root (``sudo agent-history backup restore``), what restore
+    creates would be root's and private, and the hub's shipper and indexer
+    could not use it: give it ``like``'s owner, and for a directory its
+    mode. The inbox is writable by its uploader, so nothing is followed:
+    the path is opened without following a symlink and changed through
+    that descriptor, and anything but a plain file or directory is left."""
+    if not _as_root():
+        return
+    st = like.stat()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if directory:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        print(f"warning: left the owner of {path} as it is ({exc})", file=sys.stderr)
+        return
+    try:
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+            return
+        os.fchown(fd, st.st_uid, st.st_gid)
+        if directory:
+            os.fchmod(fd, st.st_mode & 0o7777)
+    finally:
+        os.close(fd)
+
+
+def _copy_new(src: Path, dest: Path) -> bool:
+    """Copy into a directory others can write to (the hub inbox): create
+    ``dest`` only if nothing, not even a symlink, is there, and never write
+    through a link. False when something already is."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(dest, flags, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
+        shutil.copyfileobj(source, out)
+    shutil.copystat(src, dest, follow_symlinks=False)
+    return True
+
+
+def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
+               skip: tuple[Path, ...] = (), chmod_existing: bool = True,
+               like: Path | None = None) -> int:
     """Copy a queue directory file by file. Files can be uploaded and removed
-    while this runs; those, and partial (hidden or ``.part``) files, are
-    skipped. Returns how many files were copied."""
+    while this runs; those, partial (hidden or ``.part``) files and symlinks
+    are skipped, as are the directories in ``skip`` (a backup root inside
+    it, the ``.processed`` archive). With ``like``, what is created takes
+    its owner when running as root (see ``_adopt``). Returns how many files
+    were copied."""
     copied = 0
-    for folder, _dirs, files in os.walk(src):
+    skipped = {p.resolve() for p in skip}
+    for folder, dirs, files in os.walk(src):
         base = Path(folder)
+        dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink()
+                         and (base / d).resolve() not in skipped)
         target = dst / base.relative_to(src)
-        _private_dir(target)
-        for name in files:
-            if name.startswith(".") or name.endswith(".part"):
+        if like is not None and target.is_symlink():
+            dirs[:] = []  # never copy through a link someone put in the inbox
+            continue
+        created = not target.exists()
+        if chmod_existing or created:
+            _private_dir(target)
+            if created and like is not None:
+                _adopt(target, like, directory=True)
+        for name in sorted(files):
+            if name.startswith(".") or name.endswith(".part") or (base / name).is_symlink():
                 continue
             dest = target / name
-            if only_missing and dest.exists():
+            if only_missing and os.path.lexists(dest):
                 continue
             try:
-                shutil.copy2(base / name, dest)
+                if like is not None:
+                    if not _copy_new(base / name, dest):
+                        continue
+                else:
+                    shutil.copy2(base / name, dest)
             except FileNotFoundError:
                 continue
             config.secure_file(dest)
+            if like is not None:
+                _adopt(dest, like, directory=False)
             copied += 1
     return copied
+
+
+def _listing(work: Path, names: list[str]) -> dict[str, dict]:
+    """Size and SHA-256 of every file a backup holds besides its stores,
+    by posix path inside the backup."""
+    out: dict[str, dict] = {}
+    for name in names:
+        top = work / name
+        files = [top] if top.is_file() else sorted(p for p in top.rglob("*") if p.is_file())
+        for path in files:
+            out[path.relative_to(work).as_posix()] = {
+                "bytes": path.stat().st_size, "sha256": _sha256(path)}
+    return out
+
+
+def _tree_bytes(path: Path, skip: tuple[Path, ...] = ()) -> int:
+    total = 0
+    skipped = {p.resolve() for p in skip}
+    for folder, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if (Path(folder) / d).resolve() not in skipped]
+        for name in files:
+            try:
+                total += (Path(folder) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _processed_listing(inbox: Path) -> dict:
+    """The inbox's ``.processed`` archive by name: file count, byte total
+    and every file's path relative to ``.processed`` (no hashing: it can
+    hold tens of thousands of files). A restore uses the names to find
+    batches that arrived after the backup."""
+    archive = inbox / PROCESSED
+    names, total = [], 0
+    if archive.is_dir() and not archive.is_symlink():
+        for folder, dirs, files in os.walk(archive):
+            base = Path(folder)
+            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
+            for name in sorted(files):
+                path = base / name
+                try:
+                    if path.is_symlink():
+                        continue
+                    total += path.stat().st_size
+                except OSError:
+                    continue
+                names.append(path.relative_to(archive).as_posix())
+    return {"files": len(names), "bytes": total, "names": names}
+
+
+def _processed_names(manifest: dict) -> set[str]:
+    """Names (relative to ``.processed``) the backup's archive held."""
+    listed = manifest.get("processed")
+    if listed and isinstance(listed.get("names"), list):
+        return set(listed["names"])
+    prefix = f"{INBOX}/{PROCESSED}/"
+    return {rel[len(prefix):] for rel in manifest.get("contents") or {}
+            if rel.startswith(prefix)}
+
+
+_MACHINE_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # as the inbox reader's
+
+
+def _requeue_newer(inbox: Path, known: set[str]) -> int:
+    """Move batches in ``.processed/<machine>/`` that the backup did not
+    know back to ``<machine>/``, where the indexer reads them again."""
+    archive = inbox / PROCESSED
+    if not archive.is_dir() or archive.is_symlink():
+        return 0
+    moved = 0
+    for machine in sorted(archive.iterdir()):
+        if not (_MACHINE_DIR.match(machine.name) and machine.is_dir()
+                and not machine.is_symlink()):
+            continue
+        for batch in sorted(machine.iterdir()):
+            if (batch.name.startswith(".") or not batch.is_file() or batch.is_symlink()
+                    or f"{machine.name}/{batch.name}" in known):
+                continue
+            pending = inbox / machine.name
+            if not pending.exists():
+                pending.mkdir(parents=True)
+                _adopt(pending, inbox, directory=True)
+            # The reader takes *.jsonl only; a second copy archived as
+            # "b.jsonl.1" goes back under a name it reads.
+            stem = batch.name[:-len(".jsonl")] if batch.name.endswith(".jsonl") \
+                else batch.name
+            destination, n = pending / f"{stem}.jsonl", 0
+            while destination.exists():
+                n += 1
+                destination = pending / f"{stem}.requeued-{n}.jsonl"
+            os.replace(batch, destination)
+            moved += 1
+    return moved
+
+
+def _hub_inbox() -> Path | None:
+    inbox = config.inbox_dir()
+    return inbox if inbox and inbox.is_dir() and not inbox.is_symlink() else None
 
 
 def snapshot(reason: str, *, kind: str = "operation",
@@ -340,6 +531,16 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
     size = sum(p.stat().st_size for p in files)
     size += sum(Path(str(p) + "-wal").stat().st_size for p in files
                 if Path(str(p) + "-wal").exists())
+    inbox = _hub_inbox()
+    # Only a backup made by hand copies the .processed archive: it grows
+    # without bound on a hub, and an automatic backup (before an operation
+    # or a new version's first write) that ran out of space would stop the
+    # operation, ingest included. The others record it by name.
+    inbox_skip: tuple[Path, ...] = (base,)
+    if inbox and kind != "manual":
+        inbox_skip += (inbox / PROCESSED,)
+    if inbox:
+        size += _tree_bytes(inbox, skip=inbox_skip)
     free = shutil.disk_usage(base).free
     if free < size + SPACE_MARGIN:
         raise BackupError(
@@ -384,6 +585,16 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
             if source.is_dir():
                 _copy_tree(source, work / box)
                 extras.append(box)
+
+        processed = None
+        if inbox:
+            # Pending batches, notes/ and facts/, and (manual backups only)
+            # the .processed archive.
+            processed = _processed_listing(inbox)
+            processed["copied"] = kind == "manual"
+            _copy_tree(inbox, work / INBOX, skip=inbox_skip)
+            extras.append(INBOX)
+        contents = _listing(work, extras)  # every file that is not a store
         manifest = {
             "format": 1, "name": final.name, "reason": reason, "label": label,
             "kind": kind, "manual": kind == "manual",
@@ -392,6 +603,10 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
             "data_home": str(config.data_home()), "files": entries, "extras": extras,
             "damaged": damaged,
             "token_path": str(token) if TOKEN_FILE in extras else None,
+            "contents": contents,
+            "inbox": str(inbox) if inbox else None,
+            "processed": processed,
+            "identity": [TOKEN_FILE] if TOKEN_FILE in extras else [],
             # The version that wrote this data (the stamp at backup time), so
             # a restore can put it back and the next newer write backs up again.
             "written_by": written_by(),
@@ -515,7 +730,95 @@ def verify(path: Path) -> list[str]:
             state = str(exc)
         if state != "ok":
             problems.append(f"{name}: integrity check failed ({state})")
+    for rel, entry in (manifest.get("contents") or {}).items():
+        parts = rel.split("/")
+        if (not rel or rel.startswith("/") or ":" in parts[0]
+                or (config.WINDOWS and "\\" in rel)
+                or any(part in ("", ".", "..") for part in parts)):
+            problems.append(f"{rel!r}: unsafe path in the manifest")
+            continue
+        copy = path.joinpath(*parts)
+        if not copy.is_file() or copy.is_symlink():
+            problems.append(f"{rel}: missing")
+        elif copy.stat().st_size != entry.get("bytes") or _sha256(copy) != entry.get("sha256"):
+            problems.append(f"{rel}: changed since the backup was made")
     return problems
+
+
+def _format_problems(path: Path, manifest: dict) -> list[str]:
+    """Stores in a backup whose recorded vector format this version does not
+    write; restoring one would mix incompatible vectors."""
+    from . import store
+
+    out = []
+    bad = damaged(manifest)
+    for name in manifest.get("files", {}):
+        if name in bad:
+            continue
+        db = sqlite3.connect(f"file:{quote(str(path / name))}?mode=ro", uri=True)
+        try:
+            problem = store.vector_format_problem(db)
+        except sqlite3.DatabaseError as exc:
+            problem = str(exc)
+        finally:
+            db.close()
+        if problem:
+            out.append(f"{name}: {problem}")
+    return out
+
+
+# -------------------------------------------------------------------- pairing
+
+def _marker(home: Path | None = None) -> Path:
+    return (home or config.data_home()) / PAIRING_MARKER
+
+
+def pairing_required(home: Path | None = None) -> dict | None:
+    """Why this data home (restored from a backup) must be re-paired, or None."""
+    marker = _marker(home)
+    if not marker.exists():
+        return None
+    try:
+        return json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"restored_from": "unknown"}  # unreadable still blocks
+
+
+def pairing_blockers() -> list[str]:
+    """Data homes (this one and every tenant's) that still need re-pairing."""
+    homes = [config.data_home()]
+    root = config.tenants_root()
+    if root.is_dir():
+        homes += sorted(p for p in root.iterdir()
+                        if p.is_dir() and config.valid_tenant(p.name))
+    out = []
+    for home in homes:
+        info = pairing_required(home)
+        if info is not None:
+            out.append(f"{home} (restored from {info.get('restored_from')} "
+                       f"at {info.get('restored_at')})")
+    return out
+
+
+def confirm_pairing() -> bool:
+    """The operator has re-issued or checked tokens and machine pairings."""
+    marker = _marker()
+    if not marker.exists():
+        return False
+    marker.unlink()
+    return True
+
+
+def _mark_pairing(path: Path) -> None:
+    marker = _marker()
+    tmp = marker.with_name(f"{PAIRING_MARKER}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({
+        "restored_from": path.name,
+        "restored_at": datetime.datetime.now(datetime.timezone.utc).isoformat(
+            timespec="seconds"),
+    }) + "\n", encoding="utf-8")
+    config.secure_file(tmp)
+    os.replace(tmp, marker)
 
 
 # ---------------------------------------------------------------------- check
@@ -762,13 +1065,50 @@ def guarded(reason: str, *, touches: tuple[str, ...] = ("index.db",),
 
 # --------------------------------------------------------------------- restore
 
-def restore(path: Path) -> Path | None:
+def _same_path(a: str | Path, b: str | Path) -> bool:
+    return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+
+
+def _inbox_target(manifest: dict, inbox: Path | None) -> Path | None:
+    """Where a backup's inbox files go: ``inbox`` when the operator named
+    one, else the configured inbox, which must be the one the backup was
+    made from. Raises BackupError (nothing written yet) otherwise."""
+    if INBOX not in manifest.get("extras", []):
+        return inbox or config.inbox_dir()
+    if inbox is not None:
+        return inbox
+    configured = config.inbox_dir()
+    recorded = manifest.get("inbox")
+    if not configured:
+        raise BackupError(
+            f"this backup holds a hub inbox (from {recorded}) but "
+            "AGENT_HISTORY_INBOX is not set; set it (or pass --inbox <path>) and "
+            "retry. Nothing was restored.")
+    if recorded and not _same_path(recorded, configured):
+        raise BackupError(
+            f"this backup's inbox was {recorded} but AGENT_HISTORY_INBOX is "
+            f"{configured}; pass --inbox <path> to restore its inbox files there "
+            "anyway. Nothing was restored.")
+    return configured
+
+
+def restore(path: Path, *, inbox: Path | None = None) -> Path | None:
     """Put a backup's stores back in place, after backing up what is there
-    now. Queued batches missing now are put back; the token file is not
-    (that would revive revoked or rotated tokens — copy it by hand if
-    needed). The indexing lock and the backup lock are held throughout, so
-    no run writes in between and no prune removes the backup mid-copy.
-    Raises BackupError."""
+    now. Queued batches missing now are put back, and so are a hub's inbox
+    files (pending batches and the .processed archive); the token file is
+    not (that would revive revoked or rotated tokens — copy it by hand if
+    needed). Afterwards the data home needs re-pairing (see
+    ``pairing_required``). The indexing lock and the backup lock are held
+    throughout, so no run writes in between and no prune removes the backup
+    mid-copy. Raises BackupError, before writing anything when the backup is
+    not intact, holds an incompatible vector format, or holds an inbox with
+    nowhere to go: none configured, or a different one from the backup's
+    and no ``inbox`` given to say where its files go.
+
+    Batches that arrived after the backup and were already indexed (moved
+    to ``.processed``) are not in the restored index: they are moved back
+    into the inbox to be indexed again (content-hash dedup makes a repeat
+    free)."""
     from .trigger import _exclusive
 
     with _exclusive(config.lock_path(), timeout=LOCK_TIMEOUT) as held:
@@ -780,6 +1120,13 @@ def restore(path: Path) -> Path | None:
                 raise BackupError("the backup is not intact; nothing was restored:\n  "
                                   + "\n  ".join(problems))
             manifest = read_manifest(path)
+            problems = _format_problems(path, manifest)
+            if problems:
+                raise BackupError("the backup's vectors are in a format this version "
+                                  "does not write; nothing was restored:\n  "
+                                  + "\n  ".join(problems))
+            extras = manifest.get("extras", [])
+            inbox = _inbox_target(manifest, inbox)
             before = (_snapshot("before restoring " + path.name, kind="manual",
                                 label=f"pre-restore-{path.name}") if stores() else None)
             try:
@@ -807,6 +1154,21 @@ def restore(path: Path) -> Path | None:
                     os.replace(tmp, stamp)
                 else:
                     stamp.unlink(missing_ok=True)
+
+                if INBOX in extras and (path / INBOX).is_dir():
+                    # Missing files only, and the live inbox's own directory
+                    # modes left alone (its uploader may need them).
+                    like = inbox  # its owner, for what is created (see _adopt)
+                    while not like.exists() and like != like.parent:
+                        like = like.parent
+                    restored = _copy_tree(path / INBOX, inbox, only_missing=True,
+                                          chmod_existing=False, like=like)
+                    print(f"inbox: put back {restored} file(s) into {inbox}",
+                          file=sys.stderr)
+                    requeued = _requeue_newer(inbox, _processed_names(manifest))
+                    print(f"inbox: re-queued {requeued} batch(es) indexed after the "
+                          "backup was made", file=sys.stderr)
+                _mark_pairing(path)
             except _FAILURES as exc:
                 raise BackupError(
                     f"restore failed part-way ({exc}); what was there before is in "

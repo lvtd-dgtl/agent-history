@@ -181,6 +181,27 @@ def set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
     _set_meta(db, key, value)
 
 
+# How vectors are stored and compared: sqlite-vec vec0, float32, L2 distance.
+# Recorded in the index's meta; a store recording anything else is refused for
+# writing and restoring (its vectors would not be comparable with new ones).
+# Stores from before this key existed were all written this way.
+VECTOR_FORMAT = "vec0/float32/l2/v1"
+
+
+def vector_format_problem(db: sqlite3.Connection) -> str | None:
+    """Why vectors written now could not go into ``db`` (None when they can)."""
+    try:
+        stored = _get_meta(db, "vector_format")
+    except sqlite3.OperationalError:  # no meta table: nothing recorded yet
+        return None
+    if stored is None or stored == VECTOR_FORMAT:
+        return None
+    return (f"the index records vector format '{stored}', this version writes "
+            f"'{VECTOR_FORMAT}'; vectors in different formats are not comparable. "
+            "Use the agent-history version that wrote it, or rebuild with "
+            "`agent-history reindex`.")
+
+
 def open_for_write() -> tuple[sqlite3.Connection, int]:
     """Open (creating if needed) and return the connection plus vector dimension.
 
@@ -228,6 +249,11 @@ def open_for_write() -> tuple[sqlite3.Connection, int]:
         """
     )
 
+    problem = vector_format_problem(db)
+    if problem:  # before any migration or write
+        db.close()
+        raise StoreError(problem)
+
     _migrate(db)
     _ensure_fts(db)
 
@@ -243,6 +269,7 @@ def open_for_write() -> tuple[sqlite3.Connection, int]:
         )
         _set_meta(db, "model", wanted)
         _set_meta(db, "dimension", str(dimension))
+        _set_meta(db, "vector_format", VECTOR_FORMAT)
         db.commit()
         return db, dimension
 
@@ -253,6 +280,9 @@ def open_for_write() -> tuple[sqlite3.Connection, int]:
             f"Run `agent-history reindex` to rebuild, or set "
             f"AGENT_HISTORY_MODEL={stored_model} to keep using the existing index."
         )
+    if _get_meta(db, "vector_format") is None:  # a store from before the key
+        _set_meta(db, "vector_format", VECTOR_FORMAT)
+        db.commit()
     return db, int(stored_dim or 0)
 
 
@@ -383,7 +413,7 @@ def reset() -> None:
                 db.execute("DROP TABLE IF EXISTS sessions")
                 db.execute("DROP TABLE IF EXISTS session_aliases")
                 db.execute("DELETE FROM meta WHERE key IN "
-                           "('model', 'dimension', 'reembed_model')")
+                           "('model', 'dimension', 'reembed_model', 'vector_format')")
                 db.commit()
             finally:
                 db.close()

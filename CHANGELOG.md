@@ -60,6 +60,8 @@ they have no corresponding tags.
   note says how many and why: the hub sends at most 20. A blank query or
   filter is refused locally. `fact --hub` over an http-only hub says facts
   are not supported there in M1.
+  A merged search sends this machine (and any `--exclude-machine`) as
+  `exclude_machine`, so the hub fills its 20 with other machines' rows.
 - Human-format `search` and `show` output writes C0/C1 control characters
   (except newline and tab) as `\xNN`, so transcript or hub text cannot drive
   the terminal; `--json` is unchanged.
@@ -89,6 +91,25 @@ they have no corresponding tags.
 - On a hub (`AGENT_HISTORY_HUB=1`), a token file that turns invalid, unsafe or
   unreadable revokes every token at once until a valid file is back. The hub
   MCP unit template now sets `AGENT_HISTORY_HUB=1`.
+
+### Operators
+- **Re-pairing after `backup restore`.** On a hub (`AGENT_HISTORY_HUB=1`) or
+  any HTTP `mcp serve`, the re-pairing lock is checked when the server
+  starts: a restore on a live hub keeps serving until the next restart, and
+  then the unit fails (with `Restart=on-failure` it keeps retrying and
+  failing) until `agent-history backup confirm-pairing` is run. Restoring
+  any tenant blocks the shared server. A restore that fails part-way sets
+  no lock. Local stdio `mcp serve` (a laptop) only prints a warning.
+- Automatic backups (before an operation or a new version's first write)
+  no longer copy the hub inbox's `.processed` archive or count it against
+  free space; the manifest lists it by name, count and bytes. Backups made
+  with `backup create` still copy it.
+- `backup restore` refuses, before writing anything, when the configured
+  inbox is not the one the backup was made from; `--inbox <path>` restores
+  its inbox files there instead. It re-queues batches that were indexed
+  after the backup (and so are missing from the restored index) and says
+  how many. Run under sudo, directories and files it creates in the inbox
+  take the inbox root's owner, and directories its mode.
 
 ## [0.21.1] — 2026-12-11
 
