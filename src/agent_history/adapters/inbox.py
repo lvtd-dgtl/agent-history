@@ -28,19 +28,29 @@ import sys
 from pathlib import Path
 from typing import Iterator
 
-from .. import config, sessions
-from . import Record, clean_agent_id, clean_agent_type, clean_session_ref
+from .. import config, wire
+from . import Record
 
 AGENT = "inbox"
 PROCESSED = ".processed"
-SHIPPABLE_KINDS = frozenset(sessions.ALIAS_KINDS) - {"source", "uid"}
+SHIPPABLE_KINDS = wire.SHIPPABLE_KINDS
 _MACHINE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# How a batch is read. LEGACY: batches already in the inbox from today's rsync
+# shippers, line by line as always (claimed machine ignored, history_record
+# summaries become notes). UPLOAD: each batch must pass wire.validate_batch
+# as a whole (machine = the directory, which is the uploader's identity);
+# a refused batch is not indexed, not diverted and not retired.
+LEGACY = "legacy"
+UPLOAD = "upload"
 
 
 class InboxAdapter:
     name = AGENT
 
-    def __init__(self) -> None:
+    def __init__(self, mode: str = LEGACY) -> None:
+        if mode not in (LEGACY, UPLOAD):
+            raise ValueError(f"unknown inbox mode {mode!r}")
+        self.mode = mode
         self._consumed: list[tuple[str, Path]] = []
 
     def roots(self) -> list[Path]:
@@ -82,6 +92,9 @@ class InboxAdapter:
             yield from self._read(machine, path)
 
     def _read(self, machine: str, path: Path) -> Iterator[Record]:
+        if self.mode == UPLOAD:
+            yield from self._read_upload(machine, path)
+            return
         bad = 0
         try:
             handle = open(path, encoding="utf-8", errors="replace")
@@ -105,6 +118,17 @@ class InboxAdapter:
             print(f"inbox: {diverted} history_record line(s) in {machine}/{path.name} "
                   "went to the notes store, not the transcript index")
         # Only a fully read batch is eligible to be retired.
+        self._consumed.append((machine, path))
+
+    def _read_upload(self, machine: str, path: Path) -> Iterator[Record]:
+        try:
+            records = wire.parse_batch(path.read_bytes(), machine)
+        except OSError:
+            return
+        except wire.BatchError as exc:
+            print(f"inbox: refused {machine}/{path.name}: {exc}", file=sys.stderr)
+            return
+        yield from (r for r in records if r is not None)
         self._consumed.append((machine, path))
 
     def release(self) -> None:
@@ -131,13 +155,16 @@ class InboxAdapter:
                       file=sys.stderr)
 
 
-def _divert_record(line: str, machine: str) -> bool:
+def _divert_record(line: str, machine: str, mode: str = LEGACY) -> bool:
     """A history_record line in the old format is a summary, not a
     transcript: write it as a note into this machine's notes/ directory (the
     notes indexer picks it up in the same run) and keep it out of the
-    transcript index. True when the line was one."""
+    transcript index. True when the line was one. Never in UPLOAD mode: an
+    upload cannot create a note (wire refuses a summary line outright)."""
     from .. import notes
 
+    if mode != LEGACY:
+        return False
     try:
         data = json.loads(line)
     except ValueError:
@@ -157,7 +184,12 @@ def _divert_record(line: str, machine: str) -> bool:
     return True
 
 
-def _parse(line: str, machine: str) -> Record | None:
+def _parse(line: str, machine: str, mode: str = LEGACY) -> Record | None:
+    """One inbox line as a Record for ``machine`` (the directory's). LEGACY:
+    None for a malformed line. UPLOAD: wire.BatchError unless the line passes
+    the strict upload rules."""
+    if mode == UPLOAD:
+        return wire.to_record(wire.check_line(line.removesuffix("\n"), machine), machine)
     line = line.strip()
     if not line:
         return None
@@ -165,49 +197,9 @@ def _parse(line: str, machine: str) -> Record | None:
         data = json.loads(line)
     except ValueError:
         return None
-    if not isinstance(data, dict) or data.get("v") != 1:
-        return None
-    text = data.get("text")
-    if not isinstance(text, str) or not text.strip():
-        return None
-
-    def field(name: str) -> str:
-        value = data.get(name)
-        return value if isinstance(value, str) else ""
-
-    # Session identity is optional: older shippers send neither field, and
-    # the indexer derives the uid itself.
-    uid = data.get("session_uid")
-    fork_of = clean_session_ref(data.get("fork_of"))
-    if fork_of == field("session_id"):
-        fork_of = None  # a session cannot be a fork of itself
-    return Record(
-        agent=field("agent") or "unknown",
-        origin=field("origin"),
-        session_id=field("session_id"),
-        cwd=field("cwd"),
-        timestamp=field("timestamp"),
-        role=field("role") or "unknown",
-        text=text,
-        machine=machine,
-        session_uid=uid if sessions.valid_uid(uid) else None,
-        aliases=_aliases(data.get("aliases")),
-        agent_id=clean_agent_id(data.get("agent_id")),
-        agent_type=clean_agent_type(data.get("agent_type")),
-        sidechain=data.get("sidechain") is True,
-        fork_of=fork_of,
-    )
+    return wire.to_record(data, machine)
 
 
 def _aliases(raw: object) -> tuple[tuple[str, str], ...]:
-    """Well-formed link aliases only. ``source`` and ``uid`` are never taken
-    from a shipper: the hub derives the first and decides the second."""
-    if not isinstance(raw, list):
-        return ()
-    out = []
-    for item in raw[:16]:
-        if (isinstance(item, list) and len(item) == 2
-                and item[0] in SHIPPABLE_KINDS
-                and isinstance(item[1], str) and 0 < len(item[1]) <= 200):
-            out.append((item[0], item[1]))
-    return tuple(out)
+    """Kept for callers of the old name; see wire.aliases."""
+    return wire.aliases(raw)
