@@ -425,3 +425,188 @@ def test_restore_never_writes_through_a_link_planted_in_the_inbox(hub, fake_embe
     monkeypatch.setattr(os, "fchown", lambda *a: None)
     backup.restore(made)
     assert list(outside.iterdir()) == [], "nothing written through either link"
+
+
+# --------------------------- restore as root into an inbox others can write to
+#
+# The shipper (another user) can write into the inbox while a root restore
+# runs, so any path below it may be a symlink, planted beforehand or swapped
+# in between a check and a use.
+
+posix_only = pytest.mark.skipif(__import__("sys").platform == "win32",
+                                reason="POSIX symlinks and ownership")
+
+
+def as_root(monkeypatch):
+    import os
+
+    owned = {}
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid:
+                        owned.__setitem__(os.fstat(fd).st_ino, (uid, gid)))
+    return owned
+
+
+def indexed_after(hub, made_kind="operation"):
+    """A backup, then batch b3 arriving and being indexed (now in .processed)."""
+    made = backup.snapshot("before reindex", kind=made_kind)
+    drop(hub, "laptop", "b3.jsonl", line("batch B about the walrus rollout, long enough"))
+    assert index.run() == 0
+    assert (hub / ".processed" / "laptop" / "b3.jsonl").exists()
+    return made
+
+
+@posix_only
+def test_a_symlinked_machine_dir_is_not_followed_by_the_re_queue(hub, fake_embed, tmp_path,
+                                                                 monkeypatch, capsys):
+    import shutil
+
+    seed_hub(hub, fake_embed)
+    made = indexed_after(hub)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.rmtree(hub / "laptop")
+    (hub / "laptop").symlink_to(outside, target_is_directory=True)
+    as_root(monkeypatch)
+    capsys.readouterr()
+    backup.restore(made)
+    err = capsys.readouterr().err
+    assert list(outside.iterdir()) == [], "nothing moved or written through the link"
+    assert (hub / ".processed" / "laptop" / "b3.jsonl").exists(), "left where it was"
+    assert "laptop" in err and "symbolic link" in err
+    assert backup.pairing_required() is not None, "the restore of the stores counts"
+
+
+@posix_only
+def test_a_dangling_symlinked_machine_dir_does_not_fail_the_restore(hub, fake_embed, tmp_path,
+                                                                    monkeypatch, capsys):
+    import shutil
+
+    seed_hub(hub, fake_embed)
+    made = indexed_after(hub)
+    shutil.rmtree(hub / "laptop")
+    (hub / "laptop").symlink_to(tmp_path / "nowhere", target_is_directory=True)
+    as_root(monkeypatch)
+    capsys.readouterr()
+    backup.restore(made)  # no BackupError after the stores are written
+    err = capsys.readouterr().err
+    assert not (tmp_path / "nowhere").exists(), "the link is never followed to create it"
+    assert (hub / "laptop").is_symlink()
+    assert "symbolic link" in err
+    assert backup.pairing_required() is not None
+    assert not recall("walrus rollout"), "the stores are the backup's"
+
+
+@posix_only
+def test_a_parent_dir_swapped_for_a_link_mid_restore_is_not_written_through(
+        hub, fake_embed, tmp_path, monkeypatch):
+    import os
+
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    (hub / "laptop" / "b2.jsonl").unlink()  # restore will put it back
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_open = os.open
+    swapped = []
+
+    def racing_open(path, flags, *args, **kwargs):
+        # Just before the restored batch is created, the shipper swaps its
+        # parent directory for a link to somewhere else.
+        if flags & os.O_CREAT and str(path).endswith("b2.jsonl") and not swapped:
+            os.rename(hub / "laptop", hub / "laptop-moved")
+            (hub / "laptop").symlink_to(outside, target_is_directory=True)
+            swapped.append(True)
+        return real_open(path, flags, *args, **kwargs)
+
+    as_root(monkeypatch)
+    monkeypatch.setattr(os, "open", racing_open)
+    backup.restore(made)
+    assert swapped, "the race was exercised"
+    assert list(outside.iterdir()) == [], "nothing created through the swapped parent"
+
+
+@posix_only
+def test_a_final_target_swapped_for_a_link_is_not_written_or_chmodded_through(
+        hub, fake_embed, tmp_path, monkeypatch):
+    import os
+
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    (hub / "laptop" / "b2.jsonl").unlink()
+    victim = tmp_path / "victim"
+    victim.write_text("not root's to change\n")
+    victim.chmod(0o644)
+    real_open = os.open
+    swapped = []
+
+    def racing_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        # Right after restore creates the batch, the shipper replaces the
+        # new name with a link to a file of someone else's.
+        if flags & os.O_CREAT and str(path).endswith("b2.jsonl") and not swapped:
+            os.unlink(hub / "laptop" / "b2.jsonl")
+            (hub / "laptop" / "b2.jsonl").symlink_to(victim)
+            swapped.append(True)
+        return fd
+
+    as_root(monkeypatch)
+    monkeypatch.setattr(os, "open", racing_open)
+    backup.restore(made)
+    assert swapped, "the race was exercised"
+    assert victim.read_text() == "not root's to change\n"
+    assert victim.stat().st_mode & 0o777 == 0o644, "not chmodded through the link"
+
+
+def test_a_batch_pending_at_backup_time_is_not_queued_twice(hub, fake_embed, capsys):
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("before reindex", kind="operation")  # b2 pending in it
+    assert index.run() == 0  # b2 indexed after the backup
+    assert (hub / ".processed" / "laptop" / "b2.jsonl").exists()
+    capsys.readouterr()
+    backup.restore(made)
+    assert (hub / "laptop" / "b2.jsonl").exists(), "put back as the backup had it"
+    assert sorted(p.name for p in (hub / "laptop").glob("*.jsonl")) == ["b2.jsonl"], \
+        "and not re-queued from .processed as well"
+    assert (hub / ".processed" / "laptop" / "b2.jsonl").exists()
+    assert "re-queued 0 batch" in capsys.readouterr().err
+    assert index.run() == 0
+    assert recall("zebra migration") == [
+        "the pending batch about the zebra migration, long enough"]
+
+
+def test_notes_and_facts_indexed_after_the_backup_are_re_queued(hub, fake_embed, capsys):
+    from agent_history import facts, notes
+
+    def source():
+        return notes.make_source(session_id="sess-1", machine="laptop")
+
+    seed_hub(hub, fake_embed)
+    (hub / "laptop" / "notes" / "n1.jsonl").unlink()  # not a real note
+    notes.write_file(hub / "laptop" / "notes",
+                     notes.build(title="Before", summary="kept by the backup", source=source()))
+    facts.write_file(hub / "laptop" / "facts", facts.build("gateway", "owner", "kim"))
+    assert notes.index_inbox() == 0 and facts.index_inbox() == 0
+    made = backup.snapshot("before forget", kind="operation")
+    later_note = notes.write_file(
+        hub / "laptop" / "notes",
+        notes.build(title="After", summary="the walrus note", source=source()))
+    later_fact = facts.write_file(hub / "laptop" / "facts", facts.build("walrus", "owner", "lee"))
+    assert notes.index_inbox() == 0 and facts.index_inbox() == 0
+    capsys.readouterr()
+    backup.restore(made)
+    err = capsys.readouterr().err
+    assert "2 note/fact file(s) indexed after" in err
+    assert later_note.exists() and later_fact.exists(), "back where the hub reads them"
+    assert sorted(p.name for p in (hub / "laptop" / "notes").iterdir()) == [later_note.name]
+    assert sorted(p.name for p in (hub / "laptop" / "facts").iterdir()) == [later_fact.name]
+    assert not facts.rows("walrus"), "the restored store predates it"
+    assert notes.index_inbox() == 0 and facts.index_inbox() == 0
+    assert [r["value"] for r in facts.rows("walrus")] == ["lee"]
+    assert len(facts.rows("gateway")) == 1, "no duplicate"
+    assert {n["title"] for n in notes.search("note", mode="text")} >= {"After"}
+    db, _ = notes.open_store(write=False)
+    try:
+        assert db.execute("SELECT count(*) FROM notes").fetchone()[0] == 2
+    finally:
+        db.close()
