@@ -480,7 +480,8 @@ def write_file(directory: Path, fact: dict) -> Path:
     name = f"{stamp}-{fact['fact_id']}.jsonl"
     final, part = directory / name, directory / f".{name}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8",
+                   newline="\n") as fh:
         fh.write(json.dumps(fact, ensure_ascii=False) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -753,7 +754,19 @@ def run(args) -> int:
         return 1
 
     tenant = getattr(args, "tenant", None)
-    if tenant and (getattr(args, "where", None) == "local" or not config.remote_url()):
+    where = getattr(args, "where", None)
+    if (where == "hub" or tenant) and not config.remote_url():
+        from . import remote
+        if remote.transport() == "http":
+            print("error: facts are not supported over the http hub "
+                  "(AGENT_HISTORY_HUB_URL) in M1; drop --hub/--tenant to read "
+                  "this machine's facts", file=sys.stderr)
+            return 1
+        if where == "hub":
+            print("error: --hub needs AGENT_HISTORY_REMOTE=ssh://user@host for "
+                  "facts", file=sys.stderr)
+            return 1
+    if tenant and (where == "local" or not config.remote_url()):
         print("error: --tenant selects facts on a hub; set AGENT_HISTORY_REMOTE",
               file=sys.stderr)
         return 1

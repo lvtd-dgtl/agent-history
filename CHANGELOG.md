@@ -11,6 +11,163 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Added
+- **Ship to http hubs.** `AGENT_HISTORY_HUB_URL` (and named
+  `AGENT_HISTORY_HUB_URL_<NAME>`) adds destinations that `POST /v1/batches`
+  to a local manager such as SessionHull's `shull serve`: loopback-only plain
+  http, a bearer token read from a `0600` file, exact `Host`, no `Origin`,
+  `Idempotency-Key` = sha256 of the body. A batch settles only on a `200`
+  receipt whose sha256 matches (`duplicate` true or false); a lost reply is
+  retried with the same bytes and settles once; `503`/connection errors
+  wait for the next run; `422` holds with back-off (shown as a likely
+  machine id mismatch); `413` splits the batch in halves down to single
+  lines, and a single line still refused is set aside and never collected
+  again. A batch gone from an http outbox without a receipt is collected
+  again, never counted as shipped.
+  An http batch holds only lines the hub's FORMAT 1 validator accepts:
+  transcripts only (never fact, note or job records, whatever the policy),
+  `cwd`/`origin` always strings; anything else is recorded as refused and
+  never poisons a batch.
+- **Per-destination ship state.** Each destination has its own outbox and
+  state (`outbox-<name>/`, `ship-<name>.db`, both in backups), so a second
+  hub gets its own copy. The rsync destination keeps `outbox/` and
+  `ship.db`: existing machines move nothing and re-send nothing.
+- **Ship policy per destination**: an allow-list of agents and projects,
+  applied to the preview, backfill, `sync`, queueing and every retry.
+  `AGENT_HISTORY_SHIP_POLICY_<NAME>` for one destination,
+  `AGENT_HISTORY_SHIP_POLICY` for every http destination, `ship --policy
+  FILE` for the http destinations being shipped (and the rsync one only with
+  `--to ssh`). http destinations ship nothing without one; the rsync
+  destination is filtered only by `AGENT_HISTORY_SHIP_POLICY_SSH` or
+  `--to ssh --policy`, so a policy for a new hub never narrows the existing
+  one. `~` matches only this account's own home, a `..` segment is never
+  allowed, and a changed policy restarts that destination's backfill.
+- `ship --status` and `ship --to NAME`; `doctor` lists every destination
+  with its waiting and held batches.
+- Redaction patterns for Boat API keys and age secret keys.
+- **Read an http hub.** With `AGENT_HISTORY_HUB_URL` and a read token in
+  `AGENT_HISTORY_HUB_READ_TOKEN_FILE`, `search` and `show` use
+  `POST /v1/search` and `POST /v1/show` through the local manager instead of
+  `AGENT_HISTORY_REMOTE` (http wins when both are set). Fusion, labels,
+  `--local` / `--hub` and the local fallback on an offline, locked or
+  refusing hub are as over ssh. Options the hub does not take are applied to
+  its rows, except `--mode` and `--tenant`, which are reported.
+  Each hub row is type-checked field by field: a malformed row is left out
+  with one note (all of them malformed: the hub counts as unavailable), text
+  is cut at 1 Mi characters. When rows the hub sent are filtered out here
+  (this machine's own in a merged search, excluded machines, `--since`,
+  roles, the length floor, the per-session cap) and fewer than k remain, one
+  note says how many and why: the hub sends at most 20. A blank query or
+  filter is refused locally. `fact --hub` over an http-only hub says facts
+  are not supported there in M1.
+  A merged search sends this machine (and any `--exclude-machine`) as
+  `exclude_machine`, so the hub fills its 20 with other machines' rows.
+- Human-format `search` and `show` output writes C0/C1 control characters
+  as `\xNN` and bidi overrides and isolates as `\uNNNN`, so transcript or hub
+  text cannot drive the terminal or reorder what is shown. The message body
+  keeps its newlines and tabs; every other field (machine, cwd, agent, ...)
+  is printed on one line, with newline, tab and U+2028/2029 escaped too.
+  `--json` is unchanged.
+- `agent-history mcp serve --expected-host HOST[:PORT]`
+  (`AGENT_HISTORY_MCP_EXPECTED_HOST`): behind a proxy, accept exactly that one
+  Host, refuse any Origin header, and hand the MCP SDK a loopback Host so
+  `initialize` works without `421`. Off by default.
+- An `ingest` token scope, distinct from `read` and `write`. It opens no MCP
+  tool: the HTTP front door answers `403` and stdio refuses it.
+  **Upgrade the hub's MCP server before adding an `ingest` token**: an older
+  server reads `ingest` as an invalid scope, ignores the new file, and refuses
+  to start on its next restart.
+- **One validator for uploaded batches** (`wire.validate_batch`), with the
+  rules of SessionHull's gateway (`gateway/records.py` at 111b055; a parity
+  test runs both on the same cases). A gateway calls it on the raw body
+  before writing anything: a batch over 1 MiB is refused with `413`, and any
+  line that fails refuses the whole batch with `422`, naming the line. The
+  machine comes from the uploader's token, so a line claiming another one
+  refuses the batch; only transcript lines pass (no `summary` lines, job
+  records, or fact/note/job agents), so an upload can never create a note, a
+  fact or a job. The inbox reader has an `upload` mode that reads each batch
+  this way, whole or not at all (a refused batch is neither indexed nor
+  retired); its default `legacy` mode reads today's rsync batches exactly as
+  before. `ship` checks http lines against the same rules at queue time,
+  less the machine check.
+- `agent-history backup confirm-pairing`: after a restore, records that MCP
+  tokens and machine pairings were re-issued or checked, so `mcp serve` may
+  start again (see Operators).
+
+### Changed
+- On a hub (`AGENT_HISTORY_HUB=1`), `reindex` counts chunks shipped from
+  another machine as existing only in the index, so it refuses without
+  `--force`. Before, an origin path that happened to exist on the hub made
+  them look rebuildable.
+- Batches are also capped at 1 MiB of encoded bytes (newlines included). A
+  record over that alone is refused for http destinations, and still travels
+  alone to the rsync hub.
+- `cwd`, `origin`, aliases and extra metadata are redacted on the wire, not
+  only the text. For http destinations (and the rsync one with
+  `AGENT_HISTORY_SHIP_TILDE_HOME=1`) a leading home directory is written as
+  `~`; `--cwd` filters given a full home path also match that form.
+- `initialize` instructions follow the caller's scope: a read-only token is
+  told only about read tools. Tokens with write scope get the same text as
+  before, and every token keeps its current tool list.
+- The token file is re-read when it is replaced or chmodded even if its size
+  and mtime are unchanged (device, inode, ctime, mode and owner are compared).
+- On a hub (`AGENT_HISTORY_HUB=1`), a token file that turns invalid, unsafe or
+  unreadable revokes every token at once until a valid file is back. The hub
+  MCP unit template now sets `AGENT_HISTORY_HUB=1`.
+- Embedding stays serial: one chunk at a time, in order, each stored before
+  the next. A second embedding run in the same process is refused rather
+  than interleaved, and a vector whose dimension differs from the index's
+  stops the run before it is stored (what was stored so far stays).
+- The index records its vector format (`vec0/float32/l2/v1`). An index from
+  before this opens as usual and is stamped on its first write; an index
+  recording another format is refused for writing, before any migration,
+  and `reset` clears the stamp.
+
+### Operators
+- **Re-pairing after `backup restore`.** On a hub (`AGENT_HISTORY_HUB=1`) or
+  any HTTP `mcp serve`, the re-pairing lock is checked when the server
+  starts: a restore on a live hub keeps serving until the next restart, and
+  then the unit fails (with `Restart=on-failure` it keeps retrying and
+  failing) until `agent-history backup confirm-pairing` is run. Restoring
+  any tenant blocks the shared server. A restore that fails part-way sets
+  no lock. Local stdio `mcp serve` (a laptop) only prints a warning.
+- Automatic backups (before an operation or a new version's first write)
+  no longer copy the hub inbox's `.processed` archive or count it against
+  free space; the manifest lists it by name, count and bytes. Backups made
+  with `backup create` still copy it.
+- `backup restore` refuses, before writing anything, when the configured
+  inbox is not the one the backup was made from; `--inbox <path>` restores
+  its inbox files there instead. It re-queues batches that were indexed
+  after the backup (and so are missing from the restored index) and says
+  how many. Run under sudo, directories and files it creates in the inbox
+  take the inbox root's owner, and directories its mode.
+- A backup's manifest now lists every file that is not a store (a hub's
+  inbox with its pending batches, notes and facts; every outbox, including
+  `outbox-<name>/`; the token file) with its size and SHA-256, and `backup
+  verify` checks them.
+- `backup restore` refuses, before writing anything, a backup that fails
+  `verify` (a damaged or altered file) and one whose stores record a vector
+  format this version does not write. It puts back missing inbox files only.
+- `backup restore` never restores the MCP token file, which would revive
+  revoked or rotated tokens; the backup keeps a copy to restore by hand.
+- `backup restore` also re-queues notes and facts archived under
+  `.processed/<machine>/notes|facts/` after the backup, so the restored
+  notes and facts stores get them back on the next run (they dedup by id).
+  A fact that reached the hub after that backup and was then removed with
+  `fact forget` comes back with it (forget does not touch `.processed`), as
+  restoring the store brings back anything forgotten that the backup holds;
+  forget it again after restoring. Scrubbed notes come back scrubbed.
+- `backup restore` writes into the inbox only through directory
+  descriptors opened without following links (the shipper can write there
+  while a root restore runs). A link anywhere below the inbox, such as a
+  symlinked `inbox/<machine>`, is skipped and named in a warning instead of
+  being followed, and it no longer fails the restore after the stores are
+  written; how many files were left in `.processed`, and where, is
+  printed. A pending batch the restore could not put back is re-queued from
+  the archive or counted there, never silently lost. An inbox root that is
+  itself a symlink is refused before anything is written. A batch pending
+  at backup time and indexed since is no longer queued twice.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

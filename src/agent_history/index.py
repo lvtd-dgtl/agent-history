@@ -11,6 +11,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import threading
 import time
 from collections import Counter
 
@@ -272,6 +273,16 @@ def _run() -> int:
     print(f"Adapters: {', '.join(a.name for a in active)}")
 
     db, _dimension = store.open_for_write()
+    # Closed here, not left to the garbage collector: the connection sits in
+    # a reference cycle (its statement cache), and Windows cannot replace or
+    # delete index.db while any handle is open (a restore in this process).
+    try:
+        return _index_into(db, active)
+    finally:
+        db.close()
+
+
+def _index_into(db, active: list) -> int:
     seen = store.existing_hashes(db)
     print(f"Already indexed: {len(seen)} chunk(s)")
 
@@ -306,14 +317,34 @@ def _run() -> int:
     return _embed_pending(db, pending, uids, active, links)
 
 
+# Embeddings stay serial: one embed.embed call at a time, in `pending` order,
+# each stored before the next is asked for. Parallel or batched embedding is
+# deferred until vector formats and distances are versioned end to end (the
+# store records only `store.VECTOR_FORMAT` so far); tests pin this. The lock
+# refuses a second _embed_pending in this process instead of interleaving.
+_EMBEDDING = threading.Lock()
+
+
 def _embed_pending(db, pending: list[tuple], uids: "_Uids",
                    active: list = (), links: dict | None = None,
                    stats: dict | None = None) -> int:
     """Embed and store `pending` chunks, committing as it goes. Queue-like
     sources in `active` are released only when nothing was skipped."""
+    if not _EMBEDDING.acquire(blocking=False):
+        raise RuntimeError("embedding is serial: another _embed_pending is running "
+                           "in this process")
+    try:
+        return _embed_serially(db, pending, uids, active, links, stats)
+    finally:
+        _EMBEDDING.release()
+
+
+def _embed_serially(db, pending: list[tuple], uids: "_Uids", active: list,
+                    links: dict | None, stats: dict | None) -> int:
     print(f"Embedding {len(pending)} new chunk(s)...")
     started = time.time()
     failures = 0
+    dimension = store.get_meta(db, "dimension")
 
     for position, (record, text, digest, where) in enumerate(pending, 1):
         try:
@@ -329,6 +360,14 @@ def _embed_pending(db, pending: list[tuple], uids: "_Uids",
                 return 1
             print(f"  skipped (embed error): {exc}", file=sys.stderr)
             continue
+        if dimension and len(vector) != int(dimension):
+            # A different vector shape must not be mixed in; what this run
+            # stored so far has the right shape and stays.
+            db.commit()
+            raise store.StoreError(
+                f"the model returned {len(vector)}-dimensional vectors but the "
+                f"index holds {dimension}-dimensional ones; nothing of this "
+                "shape was stored. Rebuild with `agent-history reindex`.")
 
         store.insert_chunk(
             db,

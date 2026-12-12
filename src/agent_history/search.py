@@ -10,8 +10,9 @@ Three modes:
 - text: full-text only. Needs no Ollama, so it also serves as the fallback
   when the embedding endpoint is down.
 
-With `AGENT_HISTORY_REMOTE` set, results can also come from a hub: merged with
-the local ones when both exist, or hub-only when there is no local index.
+With a hub configured (`AGENT_HISTORY_REMOTE` over ssh, or an http hub with a
+read token: see ``remote.transport``), results can also come from it: merged
+with the local ones when both exist, or hub-only when there is no local index.
 
 The time axis (all opt-in; default ranking is unchanged):
 
@@ -27,12 +28,14 @@ The time axis (all opt-in; default ranking is unchanged):
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections import Counter
 
 import time
 
-from . import config, embed, facts, profiles, remote, store, supersede, timeaxis
+from . import (config, embed, facts, hub_http, profiles, remote, store,
+               supersede, timeaxis)
 
 PREVIEW_CHARS = 600
 JSON_PREVIEW_CHARS = 500
@@ -104,35 +107,38 @@ def search_rows(
     agent = ",".join(sorted(agents - {facts.AGENT})) or None
 
     db = store.open_for_read(check_model=(mode != "text"))
-    narrowing = {"cwd": cwd, "agent": agent, "machine": machine,
-                 "exclude_machine": exclude_machine, "window": window,
-                 "filters": filters}
-    fetch = _fetcher(db, query, mode, narrowing)
-    reweigh = recency is not None and sort == "relevance"
-    anchor = window.until if window.until is not None else time.time()
-    # A recent hit must be fetched before the half-life can lift it.
-    pool = max(k * 4, 40) if reweigh else k
+    try:
+        narrowing = {"cwd": cwd, "agent": agent, "machine": machine,
+                     "exclude_machine": exclude_machine, "window": window,
+                     "filters": filters}
+        fetch = _fetcher(db, query, mode, narrowing)
+        reweigh = recency is not None and sort == "relevance"
+        anchor = window.until if window.until is not None else time.time()
+        # A recent hit must be fetched before the half-life can lift it.
+        pool = max(k * 4, 40) if reweigh else k
 
-    while True:
-        rows = fetch(pool)
-        ranked = _order([_as_dict(row) for row in rows], "relevance")
-        if reweigh:
-            ranked = apply_recency(ranked, recency, anchor)
-        if not per_session:
-            break
-        ranked = cap_per_session(ranked, per_session)
-        # The cap is chosen in relevance order and refilled from deeper
-        # candidates only when it removed something, so a cap that never
-        # binds returns exactly the uncapped list.
-        if len(ranked) >= k or len(rows) < pool or pool >= _POOL_MAX:
-            break
-        pool = min(pool * 4, _POOL_MAX)
+        while True:
+            rows = fetch(pool)
+            ranked = _order([_as_dict(row) for row in rows], "relevance")
+            if reweigh:
+                ranked = apply_recency(ranked, recency, anchor)
+            if not per_session:
+                break
+            ranked = cap_per_session(ranked, per_session)
+            # The cap is chosen in relevance order and refilled from deeper
+            # candidates only when it removed something, so a cap that never
+            # binds returns exactly the uncapped list.
+            if len(ranked) >= k or len(rows) < pool or pool >= _POOL_MAX:
+                break
+            pool = min(pool * 4, _POOL_MAX)
 
-    results = ranked[:k]
-    if sort != "relevance":
-        results = _order(results, sort)
-    # Facts ride above the k transcript hits rather than taking their places.
-    return fact_hits + results
+        results = ranked[:k]
+        if sort != "relevance":
+            results = _order(results, sort)
+        # Facts ride above the k transcript hits rather than taking their places.
+        return fact_hits + results
+    finally:
+        db.close()
 
 
 # How deep a per-session cap may look for more conversations: sqlite-vec's
@@ -319,12 +325,17 @@ def run(
     per_session: int | None = None,
 ) -> int:
     """``where`` is None (decide), "local", or "hub"."""
+    hub_http.reset_notes()
     side = _side(where, machine)
     if side is None:
         return 1
     if tenant and side == "local":
         print("error: --tenant selects an index on a hub; set "
               "AGENT_HISTORY_REMOTE", file=sys.stderr)
+        return 1
+    if tenant and remote.transport() == "http":
+        print("error: --tenant is not supported by the http hub "
+              "(AGENT_HISTORY_HUB_URL): it serves one index", file=sys.stderr)
         return 1
     agent = ",".join(sorted(store.agent_set(agent))) or None  # "," names none
     options = dict(k=k, cwd=cwd, agent=agent, machine=machine,
@@ -334,11 +345,11 @@ def run(
                    min_chars=min_chars, per_session=per_session)
 
     if side == "hub":
-        if len(store.agent_set(agent)) < 2:
+        if remote.transport() == "ssh" and len(store.agent_set(agent)) < 2:
             return remote.passthrough(remote.search_args(
                 query, full=full, as_json=as_json, tenant=tenant, **options))
-        # An agent list is asked one agent at a time (see _hub_results), so
-        # the hub's answers are merged and printed here.
+        # An agent list is asked one agent at a time (see _hub_results), and
+        # the http hub answers rows, so the answers are printed here.
         try:
             hub = _hub_results(query, full=full, tenant=tenant, **options)
         except remote.RemoteError as exc:
@@ -375,10 +386,9 @@ def emit(results: list[dict], *, full: bool, as_json: bool) -> int:
 def _side(where: str | None, machine: str | None) -> str | None:
     """Which indexes to ask: "local", "hub", or "both". None means an error
     was already printed."""
-    configured = config.remote_url()
+    configured = remote.transport()
     if where == "hub" and not configured:
-        print("error: --hub needs AGENT_HISTORY_REMOTE=ssh://user@host",
-              file=sys.stderr)
+        print(f"error: --hub needs {remote.NEEDS}", file=sys.stderr)
         return None
     if where == "local" or not configured:
         return "local"
@@ -422,13 +432,127 @@ def _hub_results(query: str, *, agent: str | None, k: int, sort: str,
     by rank. Raises remote.RemoteError.
     """
     agents = sorted(store.agent_set(agent)) or [None]
-    lists = [[_with_profile({**_HUB_DEFAULTS, **row}) for row in remote.query_json(
-                 remote.search_args(query, agent=name, k=k, sort=sort,
-                                    per_session=per_session, as_json=True, **options))]
+    if remote.transport() == "http":
+        _note_http_limits(k=k, mode=options.get("mode", "hybrid"))
+        fetch = _http_hub_rows
+    else:
+        def fetch(query, **kw):
+            return remote.query_json(remote.search_args(query, as_json=True, **kw))
+    lists = [[_with_profile({**_HUB_DEFAULTS, **row}) for row in fetch(
+                 query, agent=name, k=k, sort=sort, per_session=per_session,
+                 **options)]
              for name in agents]
     if len(lists) == 1:
         return lists[0]
     return fuse(lists, sort=sort, k=k, per_session=per_session)
+
+
+def _note_http_limits(*, k: int, mode: str) -> None:
+    """Say, once per search, which options the http hub cannot honour."""
+    if mode != "hybrid":
+        hub_http.note(f"the http hub searches in hybrid mode; --mode {mode} "
+                      "applies to local results only")
+    if k > hub_http.SEARCH_K_MAX:
+        hub_http.note(f"the http hub returns at most {hub_http.SEARCH_K_MAX} "
+                      "results per agent")
+
+
+def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
+                   per_session: int | None, cwd: str | None = None,
+                   machine: str | None = None,
+                   exclude_machine: list[str] | None = None,
+                   window: timeaxis.Window | None = None,
+                   recency: float | None = None, roles: list[str] | None = None,
+                   exclude_agent: list[str] | None = None,
+                   subagents: str = "include", min_chars: int = 0,
+                   tenant: str | None = None, mode: str = "hybrid",
+                   full: bool = False) -> list[dict]:
+    """One agent's hub rows over http, narrowed here to match what the ssh
+    path's ``search`` would have returned.
+
+    The contract takes ``machine``, ``agent`` and ``project`` (``--cwd``).
+    The rest is applied to the rows it returns: excluded machines and agents,
+    roles, subagents, the length floor, the time window, recency, the
+    per-session cap and newest-first order. When any of those can drop rows
+    the hub is asked for its maximum (``SEARCH_K_MAX``), and the k kept are
+    the best of those: rows the hub ranked lower are never seen, so the
+    filters here can leave fewer than k, or none, even when the hub holds
+    more matches. When they do, one note on stderr says how many rows were
+    filtered out here and why (``_note_filtered``). Excluded machines
+    (this machine's own, in a merged search) are sent as ``exclude_machine``
+    so the hub fills k with other machines' rows; they are filtered here too,
+    for a hub older than that field. ``mode`` cannot be applied (``_note_http_limits`` says so); ``full`` needs
+    nothing, as the hub always sends whole chunks. Raises remote.RemoteError.
+    """
+    if tenant:
+        raise remote.RemoteError("the http hub has no tenants")
+    window = window or timeaxis.Window()
+    filters = make_filters(roles=roles, exclude_agent=exclude_agent,
+                           subagents=subagents, min_chars=min_chars)
+    skip = set(exclude_machine or ())
+    narrowing = bool(filters or skip or window or per_session
+                     or recency is not None)
+    own = config.machine_id()
+    rows = hub_http.search(query, k=hub_http.SEARCH_K_MAX if narrowing else k,
+                           machine=machine, agent=agent, project=cwd,
+                           exclude_machine=sorted(skip, key=lambda m: (m != own, m)))
+    rows = [{**_HUB_DEFAULTS, **row} for row in rows]
+    sent = len(rows)
+    own_dropped = sum(1 for r in rows if r.get("machine") == own and own in skip)
+    skipped = 0
+    if skip:
+        kept = [r for r in rows if r.get("machine") not in skip]
+        skipped = len(rows) - len(kept) - own_dropped
+        rows = kept
+    # Facts are what the hub held at its end of the window it was not told
+    # about, and a "newest" listing never leads with them: drop them then.
+    hub_facts = ([r for r in rows if r.get("role") == facts.ROLE]
+                 if sort == "relevance" and not window else [])
+    hub_facts = [r for r in hub_facts
+                 if not filters.exclude_agents & {facts.AGENT}
+                 and (not filters.roles or facts.ROLE in filters.roles)
+                 and filters.subagents != "only"]
+    transcript = [r for r in rows if r.get("role") != facts.ROLE]
+    rows = [r for r in transcript if window.contains(r.get("timestamp"))
+            and filters.keep(_as_tuple(r))]
+    if recency is not None and sort == "relevance":
+        anchor = window.until if window.until is not None else time.time()
+        rows = apply_recency(rows, recency, anchor)
+    if per_session:
+        rows = cap_per_session(rows, per_session)
+    filtered = len(transcript) - len(rows)
+    if len(rows) < k:
+        _note_filtered(agent, sent=sent, own=own_dropped, machines=skipped,
+                       filtered=filtered, k=k)
+    rows = rows[:k]
+    if sort != "relevance":
+        rows = _order(rows, sort)
+    return hub_facts[:k] + rows
+
+
+def _note_filtered(agent: str | None, *, sent: int, own: int, machines: int,
+                   filtered: int, k: int) -> None:
+    """Say why fewer than k hub rows are left, when rows were dropped here."""
+    parts = [f"{n} {why}" for n, why in ((own, "from this machine"),
+                                          (machines, "from excluded machines"),
+                                          (filtered, "by the filters"))
+             if n]
+    if not parts:
+        return
+    whose = f" for agent {agent}" if agent else ""
+    hub_http.note(
+        f"the http hub sent {sent} row(s){whose} (it sends at most "
+        f"{hub_http.SEARCH_K_MAX}); {own + machines + filtered} were filtered "
+        f"out here ({', '.join(parts)}), so fewer than {k} hub results are "
+        "shown and the hub may hold more")
+
+
+def _as_tuple(row: dict) -> tuple:
+    """A result dict in store row order, for ``store.Filters.keep``."""
+    return (row.get("agent"), row.get("file"), row.get("session_id"),
+            row.get("cwd"), row.get("timestamp"), row.get("role"),
+            row.get("text"), row.get("machine"), row.get("session_uid"),
+            row.get("agent_id"), row.get("agent_type"), row.get("sidechain"))
 
 
 def _with_profile(result: dict) -> dict:
@@ -469,7 +593,7 @@ def fuse(lists: list[list[dict]], *, sort: str, k: int,
 _HUB_DEFAULTS = {"agent": "?", "file": "", "session_id": "",
                  "session_uid": None, "cwd": "",
                  "timestamp": "", "role": "?", "machine": "hub",
-                 "distance": None}
+                 "distance": None, "score": None}
 
 
 def _as_dict(row: tuple) -> dict:
@@ -512,8 +636,40 @@ def sub_label(row: dict) -> str:
     return " [" + " ".join(parts) + "]"
 
 
+# C0 and C1 controls and DEL, except newline and tab; and the bidirectional
+# overrides and isolates, which reorder what is shown.
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+# A one-line field also loses newline, tab and the Unicode line breaks, so it
+# cannot print a line that looks like another result.
+_FIELD_CONTROL = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def _escape(match: re.Match) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def safe(value, text: bool = False) -> str:
+    """``value`` for a terminal. Control characters (C0, C1, DEL) and the
+    bidi overrides are written as ``\\xNN`` / ``\\uNNNN``, so text from a
+    transcript or a hub cannot move the cursor, clear the screen, set the
+    clipboard or reorder what is shown. A message body (``text=True``) keeps
+    its newlines and tabs; any other field is one line."""
+    pattern = _CONTROL if text else _FIELD_CONTROL
+    return pattern.sub(_escape, str(value))
+
+
 def _print_row(position: int, result: dict, full: bool,
                label_tenant: bool = False) -> None:
+    result = {**result, **{name: safe(result[name], text=name == "text")
+                           for name in ("text", "machine", "cwd", "agent", "role", "file", "timestamp",
+        "tenant", "agent_id", "agent_type", "profile")
+        if isinstance(result.get(name), str)}}
+    if isinstance(result.get("fact"), dict) and isinstance(
+            result["fact"].get("subject"), str):
+        result["fact"] = {**result["fact"],
+                          "subject": safe(result["fact"]["subject"])}
     if result.get("role") == facts.ROLE:
         ranking = "fact"
     elif result.get("recency") is not None and result["score"] is not None:

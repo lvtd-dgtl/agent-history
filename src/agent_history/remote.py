@@ -1,4 +1,9 @@
-"""Reach a hub over ssh — the only network path agent-history has.
+"""Reach a hub to read from: over ssh, or over http through a local manager.
+
+Which one is ``transport()``: an http hub with a read token
+(AGENT_HISTORY_HUB_URL + AGENT_HISTORY_HUB_READ_TOKEN_FILE, see ``hub_http``)
+wins over ``AGENT_HISTORY_REMOTE``; with neither, search and show stay local.
+The rest of this module is the ssh path.
 
 `AGENT_HISTORY_REMOTE=ssh://user@host[:port]` makes `search` and `show` run on
 the hub. Nothing new listens anywhere: the hub's sshd runs the command, and the
@@ -25,6 +30,29 @@ QUERY_TIMEOUT = 60     # seconds for a whole hub query before giving up
 
 class RemoteError(RuntimeError):
     """The hub could not be reached or did not answer usefully."""
+
+
+NEEDS = ("AGENT_HISTORY_REMOTE=ssh://user@host, or AGENT_HISTORY_HUB_URL with "
+         "AGENT_HISTORY_HUB_READ_TOKEN_FILE")
+
+
+def transport() -> str | None:
+    """How ``search`` and ``show`` reach the hub: ``"http"`` when an http hub
+    with a read token is configured (it wins when both are), ``"ssh"`` for
+    AGENT_HISTORY_REMOTE alone, None for no hub."""
+    if config.read_hub():
+        return "http"
+    if config.remote_url():
+        return "ssh"
+    return None
+
+
+def describe() -> str | None:
+    """One line naming the hub reads go to, for ``status``."""
+    hub = config.read_hub()
+    if hub:
+        return f"{hub.url} (http)"
+    return config.remote_url()
 
 
 def target() -> tuple[str, str | None]:

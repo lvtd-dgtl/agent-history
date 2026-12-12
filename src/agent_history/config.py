@@ -8,6 +8,7 @@ existing installs keep working across the rename.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import re
 import socket
@@ -163,14 +164,33 @@ def load_env_file() -> None:
             os.environ.setdefault(key, value)
 
 
-def ship_state_path() -> Path:
-    """What `ship` has already sent (hashes, backfill watermark)."""
-    return data_home() / "ship.db"
+# The destination named by AGENT_HISTORY_HUB_INGEST. Its state keeps the
+# layout every release before per-destination state used (``ship.db`` and
+# ``outbox/``), so an existing machine upgrades with nothing to move and
+# nothing to re-send.
+SSH_DESTINATION = "ssh"
 
 
-def outbox_dir() -> Path:
-    """Batches written by `ship` and not yet uploaded."""
-    return data_home() / "outbox"
+def _dest_suffix(dest: str | None) -> str:
+    if dest in (None, SSH_DESTINATION):
+        return ""
+    if not DESTINATION_NAME.match(dest):
+        raise ValueError(f"invalid destination name: {dest!r}")
+    return f"-{dest}"
+
+
+def ship_state_path(dest: str | None = None) -> Path:
+    """What `ship` has already sent to ``dest`` (hashes, backfill watermark,
+    receipts). The ssh destination (and ``None``) keeps ``ship.db``; any
+    other destination has ``ship-<name>.db`` beside it, so the backups that
+    copy every ``*.db`` in the data home cover it too."""
+    return data_home() / f"ship{_dest_suffix(dest)}.db"
+
+
+def outbox_dir(dest: str | None = None) -> Path:
+    """Batches written by `ship` for ``dest`` and not yet uploaded:
+    ``outbox/`` for the ssh destination, ``outbox-<name>/`` for others."""
+    return data_home() / f"outbox{_dest_suffix(dest)}"
 
 
 def jobs_dir() -> Path:
@@ -203,6 +223,116 @@ def hub_ingest() -> str | None:
 def hub_key() -> str | None:
     """Optional ssh identity file for uploads."""
     return (_env("AGENT_HISTORY_HUB_KEY", "") or "").strip() or None
+
+
+DESTINATION_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_URL_PREFIX = "AGENT_HISTORY_HUB_URL"
+
+
+class DestinationError(ValueError):
+    """The shipping destinations are configured inconsistently."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Destination:
+    """Somewhere `ship` sends batches, with its own outbox and state.
+
+    ``kind`` is ``ssh`` (rsync over ssh, AGENT_HISTORY_HUB_INGEST) or
+    ``http`` (POST /v1/batches to a local manager such as ``shull serve``).
+    The bearer token is never held here, only the path of the file it is
+    read from at send time."""
+    name: str
+    kind: str
+    target: str                       # rsync destination or base URL
+    key: str | None = None            # ssh identity file (ssh)
+    token_file: str | None = None     # bearer token file (http)
+    host: str | None = None           # exact Host header (http)
+
+
+def destinations() -> list[Destination]:
+    """Every configured destination, ssh first.
+
+    - ``AGENT_HISTORY_HUB_INGEST`` (+ ``AGENT_HISTORY_HUB_KEY``): the ssh
+      destination, named ``ssh``.
+    - ``AGENT_HISTORY_HUB_URL`` (+ ``AGENT_HISTORY_HUB_TOKEN_FILE``,
+      optional ``AGENT_HISTORY_HUB_HOST``): an http destination named
+      ``hub``.
+    - ``AGENT_HISTORY_HUB_URL_<NAME>`` (+ ``..._TOKEN_FILE_<NAME>``,
+      ``..._HOST_<NAME>``): more http destinations, named ``<name>``
+      lower-cased with ``_`` as ``-``.
+
+    Raises DestinationError on a bad name, a duplicate, or an http
+    destination without a token file: shipping fails closed rather than
+    guessing."""
+    out: list[Destination] = []
+    ingest = hub_ingest()
+    if ingest:
+        out.append(Destination(SSH_DESTINATION, "ssh", ingest, key=hub_key()))
+    suffixes = [""] + sorted(
+        k[len(_URL_PREFIX) + 1:] for k in os.environ
+        if k.startswith(_URL_PREFIX + "_") and len(k) > len(_URL_PREFIX) + 1)
+    seen = {d.name for d in out}
+    for suffix in suffixes:
+        tail = f"_{suffix}" if suffix else ""
+        url = (_env(_URL_PREFIX + tail, "") or "").strip()
+        if not url:
+            continue
+        name = suffix.lower().replace("_", "-") if suffix else "hub"
+        if name == SSH_DESTINATION or not DESTINATION_NAME.match(name):
+            raise DestinationError(
+                f"{_URL_PREFIX}{tail}: destination name {name!r} is not allowed "
+                "(lower-case letters, digits and '-', not 'ssh')")
+        if name in seen:
+            raise DestinationError(f"{_URL_PREFIX}{tail}: destination {name!r} "
+                                   "is configured twice")
+        seen.add(name)
+        token = (_env(f"AGENT_HISTORY_HUB_TOKEN_FILE{tail}", "") or "").strip()
+        if not token:
+            raise DestinationError(
+                f"{_URL_PREFIX}{tail} is set but AGENT_HISTORY_HUB_TOKEN_FILE{tail} "
+                "is not (the path of a 0600 file holding the bearer token)")
+        host = (_env(f"AGENT_HISTORY_HUB_HOST{tail}", "") or "").strip() or None
+        out.append(Destination(name, "http", url, token_file=token, host=host))
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class ReadHub:
+    """The http hub that ``search`` and ``show`` read from: the default
+    destination's URL and Host, with its own read token (the ingest token in
+    AGENT_HISTORY_HUB_TOKEN_FILE is refused on read routes, and the other way
+    round). Only the path of the token file is held here."""
+    url: str
+    token_file: str
+    host: str | None = None
+
+
+def read_hub() -> ReadHub | None:
+    """The http hub to read from, when ``AGENT_HISTORY_HUB_URL`` and
+    ``AGENT_HISTORY_HUB_READ_TOKEN_FILE`` are both set (optional
+    ``AGENT_HISTORY_HUB_HOST``). Named destinations (``..._URL_<NAME>``) are
+    for shipping only. When this is set it wins over AGENT_HISTORY_REMOTE
+    (ssh) for reading; shipping is unaffected."""
+    url = (_env(_URL_PREFIX, "") or "").strip()
+    token = (_env("AGENT_HISTORY_HUB_READ_TOKEN_FILE", "") or "").strip()
+    if not url or not token:
+        return None
+    host = (_env("AGENT_HISTORY_HUB_HOST", "") or "").strip() or None
+    return ReadHub(url, token, host)
+
+
+def ship_policy_var(dest: str | None = None) -> str:
+    """The variable naming a ship policy file: AGENT_HISTORY_SHIP_POLICY
+    (every http destination), or AGENT_HISTORY_SHIP_POLICY_<NAME> for one
+    destination (``ssh`` -> ``..._SSH``, ``work-2`` -> ``..._WORK_2``)."""
+    base = "AGENT_HISTORY_SHIP_POLICY"
+    return f"{base}_{dest.upper().replace('-', '_')}" if dest else base
+
+
+def ship_policy_path(dest: str | None = None) -> Path | None:
+    """The ship policy file from ``ship_policy_var(dest)``, if set."""
+    raw = (_env(ship_policy_var(dest), "") or "").strip()
+    return Path(raw).expanduser() if raw else None
 
 
 def hub_mode() -> bool:

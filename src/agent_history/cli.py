@@ -7,7 +7,7 @@ import json
 import sys
 
 from . import (__version__, adapters, config, coverage, embed, index, inject,
-               recent, scrub, search, ship, show, store, sync, timeaxis, trigger,
+               recent, remote, scrub, search, ship, show, store, sync, timeaxis, trigger,
                viewer)
 
 COMMANDS = {"index", "reindex", "reembed", "search", "sources", "doctor",
@@ -120,6 +120,17 @@ def _build_parser() -> argparse.ArgumentParser:
                      dest="backfill",
                      help="also send chunks already in the local index "
                           "(covers transcripts no longer on disk)")
+    shp.add_argument("--policy", metavar="FILE", default=None,
+                     help="JSON allow-list of agents and projects that may ship "
+                          "to the http destinations (and to ssh only with --to "
+                          "ssh); else AGENT_HISTORY_SHIP_POLICY_<NAME> or "
+                          "AGENT_HISTORY_SHIP_POLICY. An http destination ships "
+                          "nothing without one")
+    shp.add_argument("--to", metavar="NAME", default=None, dest="only",
+                     help="only this destination (ssh, hub, or a named one)")
+    shp.add_argument("--status", action="store_true",
+                     help="show each destination's waiting, held and received "
+                          "batches; send nothing")
 
     sjb = sub.add_parser(
         "ship-jobs", help="send claude -p job transcripts to the hub "
@@ -347,6 +358,9 @@ def _build_parser() -> argparse.ArgumentParser:
                        ("check", "check the live stores and compare with a backup"),
                        ("verify", "check that a backup's files are intact"),
                        ("restore", "put a backup's stores back in place"),
+                       ("confirm-pairing", "after a restore: tokens and machine "
+                                           "pairings were re-issued or checked, so "
+                                           "`mcp serve` may start"),
                        ("delete", "delete one backup")):
         action = bak_sub.add_parser(name, help=text)
         target = action.add_mutually_exclusive_group()
@@ -363,6 +377,10 @@ def _build_parser() -> argparse.ArgumentParser:
         if name in ("restore", "delete"):
             action.add_argument("--yes", action="store_true",
                                 help="do it; without it, only says what would happen")
+        if name == "restore":
+            action.add_argument("--inbox", help="put the backup's hub inbox files here "
+                                                "(needed when it differs from the inbox "
+                                                "the backup was made from)")
         if name == "check":
             action.add_argument("--against", default="latest",
                                 help="backup to compare with (default: latest; "
@@ -412,15 +430,22 @@ def _build_parser() -> argparse.ArgumentParser:
                             default=default(False),
                             help="permit a non-loopback --host (only behind an "
                                  "authenticating TLS proxy)")
+        target.add_argument("--expected-host", default=default(None),
+                            metavar="HOST[:PORT]",
+                            help="accept only this Host (the proxy's public "
+                                 "name), refuse any Origin, and hand the SDK "
+                                 "a loopback Host (default: "
+                                 "AGENT_HISTORY_MCP_EXPECTED_HOST, else off)")
     mtok = mcp_sub.add_parser("token", help="manage bearer tokens (hashes only "
                                             "are stored, in a 0600 file)")
     mtok_sub = mtok.add_subparsers(dest="token_command", required=True)
     tadd = mtok_sub.add_parser("add", help="create a token and print it once")
     tadd.add_argument("name")
     tadd.add_argument("--scope", required=True, action="append",
-                      choices=["read", "write"],
-                      help="read (recall/show) or write (record); repeatable, "
-                           "but prefer one scope per token")
+                      choices=["read", "write", "ingest"],
+                      help="read (recall/show/fact_get), write (record/note/"
+                           "fact) or ingest (batch upload only: no MCP access); "
+                           "repeatable, but prefer one scope per token")
     tadd.add_argument("--tenant", help="the one tenant index this token opens "
                                        "(omit on a hub without tenants)")
     tadd.add_argument("--machine", help="provenance for records written with "
@@ -440,7 +465,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     if args.mcp_command in (None, "serve"):
         return mcp_server.serve(
             transport="stdio" if args.stdio else "http", host=args.host,
-            port=args.port, allow_non_loopback=args.allow_non_loopback)
+            port=args.port, allow_non_loopback=args.allow_non_loopback,
+            expected_host=args.expected_host)
     try:
         if args.token_command == "add":
             token = mcp_auth.add_token(args.name, args.scope, args.tenant,
@@ -475,12 +501,12 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _add_where(parser: argparse.ArgumentParser) -> None:
-    """--local / --hub: pin a command to one side when AGENT_HISTORY_REMOTE is set."""
+    """--local / --hub: pin a command to one side when a hub is configured."""
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--local", dest="where", action="store_const",
                        const="local", help="only this machine's index")
     group.add_argument("--hub", dest="where", action="store_const",
-                       const="hub", help="only the hub (AGENT_HISTORY_REMOTE)")
+                       const="hub", help="only the hub (AGENT_HISTORY_HUB_URL or AGENT_HISTORY_REMOTE)")
 
 
 def _add_filters(parser: argparse.ArgumentParser) -> None:
@@ -724,6 +750,14 @@ def _backup_one(args, action: str, backup, json) -> int:
         else:
             backup.print_report(report, no_loss=args.no_loss)
         return 0 if report.ok(args.no_loss) else 1
+    if action == "confirm-pairing":
+        info = backup.pairing_required()
+        if not backup.confirm_pairing():
+            print(f"{config.data_home()}: no restore is waiting for re-pairing")
+            return 0
+        print(f"{config.data_home()}: re-pairing confirmed after the restore from "
+              f"{info.get('restored_from')}; `mcp serve` may start")
+        return 0
     path = backup.resolve(args.name)
     if action == "verify":
         problems = backup.verify(path)
@@ -755,10 +789,28 @@ def _backup_one(args, action: str, backup, json) -> int:
             if backup.TOKEN_FILE in manifest.get("extras", []):
                 print(f"the token file is not restored (it would revive revoked "
                       f"tokens); it is in {path / backup.TOKEN_FILE} if needed.")
+            if backup.INBOX in manifest.get("extras", []):
+                target = args.inbox or config.inbox_dir()
+                print(f"would put back missing hub inbox files into "
+                      f"{target or '(AGENT_HISTORY_INBOX is not set)'}, and re-queue "
+                      "batches indexed after the backup was made.")
+                recorded = manifest.get("inbox")
+                if target and recorded and not args.inbox \
+                        and not backup._same_path(recorded, target):
+                    print(f"refused as it stands: the backup's inbox was {recorded}; "
+                          "pass --inbox <path> to restore its files elsewhere.")
+            print("after restoring, `mcp serve` refuses to start until re-pairing is "
+                  "confirmed (`agent-history backup confirm-pairing`).")
             return 0
-        before = backup.restore(path)
+        from pathlib import Path
+
+        inbox = Path(args.inbox).expanduser() if args.inbox else None
+        before = backup.restore(path, inbox=inbox)
         if before:
             print(f"backup of the replaced data: {before}")
+        print("re-pairing required: re-issue (or check) MCP tokens and machine "
+              "pairings, then run `agent-history backup confirm-pairing`; until then "
+              "`mcp serve` refuses to start.")
         report = backup.check(against=path)
         backup.print_report(report)
         return 0 if report.ok(no_loss=True) else 1
@@ -875,10 +927,17 @@ def _cmd_doctor() -> int:
     if config.hub_mode():
         print(f"hub:        THIS install is a hub (inbox {config.inbox_dir()}; "
               "redaction forced)")
-    if config.hub_ingest():
-        print(f"ship to:    {config.hub_ingest()}  (agent-history ship)")
-    if config.remote_url():
-        print(f"search hub: {config.remote_url()}")
+    try:
+        dests = config.destinations()
+    except config.DestinationError as exc:
+        dests = []
+        print(f"ship to:    MISCONFIGURED — {exc}")
+    for line in ship.status_lines(dests):
+        print(f"ship to:    {line}" if not line.startswith("  ") else f"           {line}")
+    for dest in dests:
+        print(f"ship policy: {ship.policy_line(dest)}")
+    if remote.describe():
+        print(f"search hub: {remote.describe()}")
 
     ok, detail = embed.reachable()
     print(f"ollama up:  {'yes' if ok else 'NO'} ({detail})")
@@ -1102,7 +1161,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                             where=args.where, tenant=args.tenant)
         if args.command == "ship":
             return ship.run(dry_run=args.dry_run, backfill=args.backfill,
-                            migrate_only=args.migrate)
+                            migrate_only=args.migrate, policy_path=args.policy,
+                            only=args.only, status=args.status)
         if args.command == "ship-jobs":
             from . import jobs
             return jobs.run(args.final, dry_run=args.dry_run, wait=args.wait)

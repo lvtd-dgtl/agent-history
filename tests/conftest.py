@@ -70,6 +70,14 @@ def isolated_env(tmp_path, monkeypatch):
     """Point every path at tmp_path and clear inherited configuration."""
     for name in _LEAKY:
         monkeypatch.delenv(name, raising=False)
+    # Ship destinations and policy, including named ones (..._URL_<NAME>).
+    import os
+    for name in list(os.environ):
+        if name.startswith(("AGENT_HISTORY_HUB_URL", "AGENT_HISTORY_HUB_TOKEN_FILE",
+                            "AGENT_HISTORY_HUB_READ",
+                            "AGENT_HISTORY_HUB_HOST", "AGENT_HISTORY_SHIP_",
+                            "CLAUDE_HISTORY_HUB_", "CLAUDE_HISTORY_SHIP_")):
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AGENT_HISTORY_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("AGENT_HISTORY_PROJECTS", str(tmp_path / "projects"))
     # Pin every adapter inside tmp_path so a developer's real transcripts
@@ -111,6 +119,15 @@ def fake_embed(monkeypatch):
     monkeypatch.setattr(embed_module, "probe_dimension", lambda: 8)
     # store.py and index.py both imported the module, not the function.
     return calls
+
+
+def set_own_home(monkeypatch, home: str) -> None:
+    """Make ``home`` this account's home for the ship policy, on every OS.
+    Setting HOME alone is not enough: on Windows ``expanduser`` reads
+    USERPROFILE, and the policy also adds USERPROFILE there."""
+    from agent_history import policy
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setattr(policy, "own_homes", lambda: (policy._clean(home),))
 
 
 def write_transcript(root: Path, project: str, name: str, messages: list[dict]) -> Path:

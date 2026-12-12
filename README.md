@@ -775,10 +775,135 @@ $ agent-history ship --backfill-from-index  # also chunks already in your index,
 Run it from a timer (`deploy/machine/`: a systemd user unit every 2
 minutes). With `AGENT_HISTORY_HUB_INGEST` set, the SessionEnd/PreCompact
 hooks ship too, right after indexing. Shipping is idempotent and crash-safe:
-new records are written to `outbox/` as immutable batches (at most 2000 lines),
+new records are written to `outbox/` as immutable batches (at most 2000 lines
+and 1 MiB of encoded bytes, newlines included; a line is never split),
 uploaded with `rsync --remove-source-files`, and a record counts as shipped
 only once its batch has left the outbox. A failed upload leaves the batches in
 place for the next run; overlapping runs no-op under a lock.
+
+**Shipping to an http hub (SessionHull).** Besides the rsync destination,
+`ship` can POST to a local manager such as `shull serve`, which forwards over
+its own encrypted tunnel. Each destination has its own state and outbox, so
+every hub gets its own full copy and one being down holds back no other:
+
+```console
+$ export AGENT_HISTORY_HUB_URL=http://127.0.0.1:8765          # destination "hub"
+$ export AGENT_HISTORY_HUB_TOKEN_FILE=~/.config/sessionhull-dev/ingest.token   # 0600
+$ export AGENT_HISTORY_SHIP_POLICY=~/.config/agent-history/ship-policy.json   # http destinations
+$ export AGENT_HISTORY_HUB_URL_WORK=http://127.0.0.1:8766     # another, "work"
+$ export AGENT_HISTORY_HUB_TOKEN_FILE_WORK=~/.config/sessionhull-dev/work.token
+$ agent-history ship --dry-run              # per destination, policy applied
+$ agent-history ship                        # every destination (--to hub: one)
+$ agent-history ship --status               # waiting, held and received, per destination
+```
+
+- **Where state lives.** The rsync destination (named `ssh`) keeps `ship.db`
+  and `outbox/` exactly as before, so an existing machine upgrades with
+  nothing moved and nothing re-sent. An http destination `<name>` has
+  `ship-<name>.db` and `outbox-<name>/` beside them; backups cover both.
+- **The transport.** Plain `http://` is allowed only to a loopback IP
+  (`127.0.0.1`, `::1`); `https://` (certificate-checked) to anything. The
+  bearer token is read at send time from `AGENT_HISTORY_HUB_TOKEN_FILE`, which
+  must be owner-only (`chmod 600`; anything group- or world-readable is
+  refused) — never from argv or an environment value, and never printed.
+  On Windows that mode check is skipped (there are no POSIX mode bits):
+  keep the token file in your own profile and restrict its ACL yourself
+  (`icacls <file> /inheritance:r /grant:r "%USERNAME%:R"`). The
+  `Host` header is exactly the URL's `host:port` (or
+  `AGENT_HISTORY_HUB_HOST`), no `Origin` is sent, and `*_proxy` is ignored.
+- **Settle only on a receipt.** Each batch goes as `POST /v1/batches` with
+  `Idempotency-Key: <sha256 of the body>`. It counts as shipped only on a
+  `200` whose `sha256` equals the body's (`duplicate: true` counts the same),
+  and the receipt (sha, bytes, records, duplicate, time) is kept in the
+  destination's state. A reply lost after the hub wrote the batch is retried
+  with the same bytes and key, and settles once. `503 vault_locked`, `401`/
+  `403` and connection errors leave everything for the next run. `422` (or
+  `400`, or a receipt that does not match) holds the batch and retries it only
+  after a growing back-off (15 min, 1 h, 4 h, then daily). A batch that
+  disappears from the outbox without a receipt is never counted as shipped:
+  its records are collected again. `413` splits the batch in halves and sends
+  them in its place, down to single lines; a single line the hub still
+  refuses is renamed `*.jsonl.too-big`, its record is listed as refused
+  (`ship --status`) and never collected again. Held batches show in
+  `ship --status` and `doctor`.
+- **Machine id.** SessionHull refuses (`422`) a batch whose records'
+  `machine` is not the machine id its ingest token was issued for. Records
+  carry `config.machine_id()` (`AGENT_HISTORY_MACHINE`, else the short host
+  name; `doctor` prints it), which is also what `shull machine add` defaults
+  to: add the machine under that same id. A `422` is held like any refusal,
+  and `ship --status` / `doctor` say "machine mismatch?" beside it.
+- **Transcripts only, and only what the hub accepts.** An http hub
+  (SessionHull M1) refuses a whole batch for one bad line, so nothing it
+  would refuse is queued for it, whatever the policy allows: no `fact`,
+  `note` or `job` records (even with `"agents": ["*"]`), `cwd` and `origin`
+  always strings (`""` when unknown), a known role, non-blank agent and text,
+  no `\x1f` in agent, session id or origin, a canonical `session_uid`, and
+  strict UTF-8. Such a record is counted in the run's output, recorded as
+  refused (`ship --status`), and re-checked on later runs; batches already
+  waiting are cleaned the same way before they are sent. The rsync hub's
+  lines are unchanged.
+- **Oversized records.** A record whose line alone is over 1 MiB is refused
+  for an http destination (counted in the run's output and in `--status`,
+  never split, never sent); the rest still ship. The rsync hub has no such
+  limit, so there such a record travels in a batch of its own, as before.
+- **Home directories.** For an http destination, a leading home directory in
+  `cwd` and `origin` is written as `~` (`/home/<u>`, `/Users/<u>`, `/root`,
+  `/mnt/<d>/Users/<u>`, `C:\Users\<u>`, and this account's own home), so user
+  names stay home. The rsync destination keeps full paths unless
+  `AGENT_HISTORY_SHIP_TILDE_HOME=1`, so an existing hub's sessions keep
+  matching. **Do not turn that on for an ssh hub that already holds this
+  machine's history** without planning for it: it changes `cwd` and
+  `origin` on the wire, so memory and doc files (pseudo sessions, whose
+  identity includes the origin) arrive as new sessions beside the old ones,
+  and `--cwd` filters on the hub see two spellings of every path. `search --cwd` and `sessions --cwd` given a full home path also
+  match the `~` form, so project filters keep working on a hub.
+
+**The ship policy** lists exactly which agents and projects may leave the
+machine. Each destination has its own:
+
+| Destination | Policy, first match wins |
+|---|---|
+| http `<name>` | `ship --policy FILE`; `AGENT_HISTORY_SHIP_POLICY_<NAME>`; `AGENT_HISTORY_SHIP_POLICY`; else **ships nothing** |
+| rsync (`ssh`) | `ship --to ssh --policy FILE`; `AGENT_HISTORY_SHIP_POLICY_SSH`; else ships everything, as it always has |
+
+So a policy written for a new http hub never narrows what an existing rsync
+hub receives (nor rewrites the batches already waiting for it); the rsync
+destination is filtered only when a policy is named for it. `<NAME>` is the
+destination name upper-cased with `-` as `_` (the default http destination
+is `hub`: `AGENT_HISTORY_SHIP_POLICY_HUB`). `doctor` prints which file each
+destination uses.
+
+```json
+{"agents": ["claude-code", "codex"],
+ "projects": ["~/repos/sessionhull", "/srv/work/site"]}
+```
+
+Both keys are required and no other is accepted, so a typo cannot widen it;
+`"*"` in a list allows everything in it. A record ships when its agent is
+listed and its project is: the project is the record's `cwd` (or, with no
+`cwd`, its `origin` path), normalised (`\` as `/`, no repeated or trailing
+`/`, no `.` segments, Unicode NFC, Windows drives case-insensitive, a
+`\\server\share` network path never equal to `/server/share`, and **this
+account's own home** as `~`). `~` is never another user's home: on a shared machine
+`~/repos/app` does not allow `/home/<someone-else>/repos/app` (list that
+path in full if you mean it). A path with a `..` segment is never allowed,
+and a listed project cannot contain one. A listed project allows its own
+directory and everything under it, segment by segment, never a sibling that
+shares a prefix (`~/repos/app` does not allow `~/repos/app2`). Matching
+reads the path as recorded and does not follow symlinks: a link inside an
+allowed project that points at a private directory is allowed with it. The policy is
+applied to the `--dry-run` preview, to `--backfill-from-index`, to `sync`
+(the rsync destination's policy), when records are queued, and again to
+every batch already waiting before it is sent: a project removed from the
+policy sends nothing more (its waiting lines are dropped and recorded, and
+are collected again if the policy later allows them). When a destination's
+policy changes, its backfill starts again from the first indexed row, so
+rows an earlier policy denied are collected once the new one allows them
+(rows already sent are skipped). A policy file that cannot be read or parsed
+stops shipping to the destinations it applies to.
+`ship-jobs`, notes and facts go only to the rsync hub, as before, and **no
+ship policy applies to them**: with a policy set, they still reach the rsync
+hub unfiltered.
 
 **The hub** sets `AGENT_HISTORY_HUB=1` and `AGENT_HISTORY_INBOX=<dir>`. In hub
 mode only the inbox is indexed (never the hub's own transcripts) and
@@ -804,6 +929,29 @@ another machine said word for word.
   prints one warning line to stderr and still returns the local results.
 - `show` looks locally first, then asks the hub, so any hit can be opened.
 
+**Searching an http hub.** With SessionHull's local manager (`shull serve`),
+set `AGENT_HISTORY_HUB_URL` (as for `ship`) and
+`AGENT_HISTORY_HUB_READ_TOKEN_FILE`, the path of the machine's **read** token
+(`0600`; the ingest token in `AGENT_HISTORY_HUB_TOKEN_FILE` is refused on read
+routes). `search` then sends `POST /v1/search` and `show` sends
+`POST /v1/show`, with the same loopback/https, exact-`Host` and token-file
+rules as `ship`; the query and session id travel only in the JSON body.
+
+- When both an http read hub and `AGENT_HISTORY_REMOTE` are set, **http wins**
+  for `search` and `show` (`doctor`'s `search hub:` line says which). Without a
+  read token file, reading stays on ssh as before; shipping is unaffected.
+- Merging, `@machine` labels, `--local` / `--hub`, and the one-line warning
+  with local results when the hub is offline, locked (`503 vault_locked`) or
+  refuses the token (`401`/`403`) work as over ssh. `--hub` with the hub down
+  is an error.
+- The hub filters by `--machine`, `--agent` and `--cwd` (sent as `project`).
+  `--exclude-machine`, `--exclude-agent`, `--role`, `--subagents`,
+  `--min-chars`, the time window, `--recency`, `--per-session` and
+  `--sort newest` are applied here to the rows it returns, after asking for
+  its maximum (20); with a time window, hub facts are left out. `--mode` is
+  not applied to hub rows (the hub always searches hybrid) and `--tenant` is
+  refused (an http hub serves one index); both are reported on stderr.
+
 **Tenancy.** A hub can hold several people's or clients' history, and one
 tenant must never be able to read another's. Separation is structural: **one
 index file per tenant**, not a tenant column. The layout is
@@ -828,7 +976,19 @@ command in `authorized_keys`, never from the client's request.
   and `scrub`, stored chunks are first stitched back into whole records, so a secret
   cut by a chunk boundary is still redacted whole. A chunk that cannot be stitched
   is redacted alone, and a long base64-like run touching its edge is replaced with
-  `[REDACTED:fragment]` as a safety net.)
+  `[REDACTED:fragment]` as a safety net.) Not only the text: `cwd`, `origin`,
+  link aliases and any extra metadata on the wire are redacted the same way.
+  Patterns cover private keys, Anthropic, OpenAI, GitHub, AWS, Slack, Stripe,
+  Google, 1Password, Scribe, Boat (`boat_` + 32 or more base62 characters) and
+  age (`AGE-SECRET-KEY-1…`, `AGE-PLUGIN-…-1…`) keys, JWTs, bearer tokens,
+  passwords in URLs and `name=value` assignments with a secret-sounding name.
+  **What still gets through in prose:** a secret with no recognisable prefix
+  that is not written as an assignment (a bare random password or hex key in
+  a sentence, "the password is hunter2"), a value split across lines or
+  quoted strangely, short values (under 8 characters), personal data (names,
+  e-mail addresses, phone numbers, addresses), customer data pasted from a
+  database, internal host names and IPs, and paths outside a home directory.
+  Keep such projects out with the ship policy.
 - **Two kinds of key, both pinned.** Ingest keys are `command="rrsync -wo
   <dir>",restrict`: they can only write into one directory and cannot read
   anything back. Search keys are `command="agent-history serve-ssh
@@ -983,12 +1143,18 @@ ever creates new files (`O_EXCL`, renamed into place). Undoing a record is an
 operator's job (`purge` on the hub).
 
 **Tokens.** Every request carries `Authorization: Bearer <token>`. A token has
-a scope (`read`: recall and show; `write`: record) and names exactly **one
+a scope (`read`: recall, show and fact_get; `write`: record, note and fact;
+`ingest`: batch upload only, refused by MCP with `403`) and names exactly **one
 tenant** index; the tenant never comes from the request. Prefer one scope per
 token. Only SHA-256 hashes are stored, in `$AGENT_HISTORY_HOME/mcp-tokens.json`
 (or `AGENT_HISTORY_MCP_TOKENS`), which must be `0600` and owned by the server's
 user; comparison is constant-time, and adding or revoking a token takes effect
-without a restart. Tokens are never accepted in argv and never logged.
+without a restart (the file is re-read when it is replaced, rewritten,
+chmodded or removed, even if its size and mtime stay the same). On a hub
+(`AGENT_HISTORY_HUB=1`) a token file that turns unreadable, malformed,
+group/world-accessible or foreign-owned stops **every** token at once,
+environment tokens included, until a valid file is back; elsewhere the last
+good set stays in force. Tokens are never accepted in argv and never logged.
 
 ```console
 $ agent-history mcp token add router-read  --scope read  --tenant kim
@@ -1018,10 +1184,20 @@ characters), with `AGENT_HISTORY_MCP_TENANT` and `AGENT_HISTORY_MCP_MACHINE`.
 (one request, one answer, nothing to keep alive), on **127.0.0.1:8765** by
 default. A non-loopback `--host` is refused unless you pass
 `--allow-non-loopback`, which belongs only behind an authenticating
-TLS-terminating proxy. Requests without a valid token get `401` before they
+TLS-terminating proxy. Behind a proxy that forwards its public name as the
+Host header, set `--expected-host hub.example.com` (or
+`AGENT_HISTORY_MCP_EXPECTED_HOST`): a request must then carry exactly that one
+Host and no `Origin` header at all (an empty one included), and is handed to
+the MCP SDK with a loopback Host so it initialises without `421`; any other
+Host gets `421`, a missing or duplicate Host `400`, any Origin `403`, all
+before the token is checked. The match includes the port exactly: proxies such
+as Caddy pass the client's Host through, usually without `:443`, so set the bare
+name unless clients really send a port. Unset, the SDK's own loopback-only check
+applies as before. Requests without a valid token get `401` before they
 reach MCP; `GET /healthz` answers `ok` and nothing else. The tool list a
-client sees is filtered to its token's scope, and every call is checked
-again. Calls are rate-limited per token (60 reads and 20 writes a minute).
+client sees, and the `initialize` instructions, are filtered to its token's
+scope (a read-only token is told nothing about write tools), and every call is
+checked again. Calls are rate-limited per token (60 reads and 20 writes a minute).
 Results never include a hit's origin (the file path on the machine that
 shipped it); `project` is the session's working directory, as `search` shows.
 
@@ -1425,7 +1601,14 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_MACHINE` | short hostname | This machine's name in a shared index |
 | `AGENT_HISTORY_HUB_INGEST` | – | rsync destination for `ship`, e.g. `ahub@host:` |
 | `AGENT_HISTORY_HUB_KEY` | – | ssh identity file for uploads |
-| `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results |
+| `AGENT_HISTORY_HUB_URL` | – | http destination `hub` for `ship`: `http://127.0.0.1:<port>` (loopback only) or `https://…` |
+| `AGENT_HISTORY_HUB_TOKEN_FILE` | – | Path of the bearer token for `AGENT_HISTORY_HUB_URL`; must be `0600` (required with it) |
+| `AGENT_HISTORY_HUB_HOST` | URL's `host:port` | Exact `Host` header for `AGENT_HISTORY_HUB_URL` |
+| `AGENT_HISTORY_HUB_READ_TOKEN_FILE` | – | Path of the **read** token (`0600`) for `AGENT_HISTORY_HUB_URL`; when set, `search` and `show` read that hub over http, ahead of `AGENT_HISTORY_REMOTE` |
+| `AGENT_HISTORY_HUB_URL_<NAME>` | – | More http destinations, named `<name>` (lower case, `_` as `-`), each with its own `..._TOKEN_FILE_<NAME>` and optional `..._HOST_<NAME>` |
+| `AGENT_HISTORY_SHIP_POLICY` | – | Ship policy file (agents and projects allowed to ship); `ship --policy` overrides it. Without one, http destinations ship nothing |
+| `AGENT_HISTORY_SHIP_TILDE_HOME` | off | `1` writes the home directory as `~` in `cwd`/`origin` for the rsync destination too (always on for http) |
+| `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results (an http read hub wins when both are set) |
 | `AGENT_HISTORY_REMOTE_KEY` | – | ssh identity file for hub searches |
 | `AGENT_HISTORY_HUB` | – | `1` makes this install a hub: inbox only, redaction forced |
 | `AGENT_HISTORY_INBOX` | – | Directory of `<machine>/*.jsonl` batches (hub) |
@@ -1434,6 +1617,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_MCP_READ_TOKEN` / `_WRITE_TOKEN` | – | Single-tenant alternative to the token file (32+ characters) |
 | `AGENT_HISTORY_MCP_TENANT` / `_MACHINE` | – | Tenant and record provenance for the environment tokens |
 | `AGENT_HISTORY_MCP_TOKEN` | – | The caller's token for `agent-history mcp --stdio` |
+| `AGENT_HISTORY_MCP_EXPECTED_HOST` | – (off) | The one Host header `agent-history mcp` accepts behind a proxy; any Origin is refused (`--expected-host`) |
 
 Switching `AGENT_HISTORY_MODEL` calls for **`agent-history reembed`** —
 vectors from different models are not comparable, and the tool detects the

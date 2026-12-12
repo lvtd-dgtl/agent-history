@@ -63,6 +63,40 @@ TOOL_SCOPE = {"history_recall": "read", "history_show": "read",
               "history_fact": "write", "history_fact_get": "read"}
 NOTES_OPTIONS = ("exclude", "include", "only")
 
+# What `initialize` tells a client. A caller that holds write scope gets the
+# full text, exactly as before scopes shaped it; a read-only caller is told
+# nothing about tools it cannot use.
+INSTRUCTIONS = (
+    "Search and add to the user's history of AI conversations (Claude Code, "
+    "claude.ai, other agents, every machine). Use history_recall when past "
+    "context would help, history_show to read around a hit, and history_record "
+    "to save decisions, findings and links at milestones and when a chat wraps "
+    "up. history_note adds a session note (a summary with a link to its "
+    "source), kept apart from transcripts. Records and notes are append-only "
+    "and secrets are redacted before storage. history_fact keeps the current "
+    "value of a thing (a host, a default, where something lives) with its "
+    "history; history_fact_get reads it, and history_recall shows matching "
+    "facts first. Hits a newer hit appears to replace carry a warning."
+)
+READ_INSTRUCTIONS = (
+    "Search the user's history of AI conversations (Claude Code, claude.ai, "
+    "other agents, every machine). This connection is read-only. Use "
+    "history_recall when past context would help and history_show to read "
+    "around a hit. history_fact_get reads curated facts (the current value of "
+    "a host, a default, where something lives), and history_recall shows "
+    "matching facts first. Hits a newer hit appears to replace carry a warning."
+)
+NO_TOOLS_INSTRUCTIONS = "This token opens no history tools."
+
+
+def instructions_for(identity: Identity | None) -> str:
+    scopes = identity.scopes if identity else frozenset()
+    if "write" in scopes:
+        return INSTRUCTIONS
+    if "read" in scopes:
+        return READ_INSTRUCTIONS
+    return NO_TOOLS_INSTRUCTIONS
+
 _CHAT_URL = re.compile(
     r"^https://claude\.ai/(?:chat|project/[0-9a-f-]+/chat)/([0-9a-f]{8}-[0-9a-f]{4}-"
     r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#].*)?$")
@@ -484,7 +518,8 @@ def _write_batch(directory: Path, line: str, record_id: str) -> Path:
     final = directory / name
     part = directory / f".{name}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8",
+                   newline="\n") as fh:
         fh.write(line + "\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -721,12 +756,18 @@ class Gate:
         return identity
 
     async def middleware(self, ctx, call_next):
-        """List only the tools this caller's token may use. Calls are checked
-        again inside each tool, so knowing a hidden name gets nothing."""
-        if getattr(ctx, "method", None) != "tools/list":
+        """List only the tools this caller's token may use, and describe only
+        those in the instructions. Calls are checked again inside each tool,
+        so knowing a hidden name gets nothing."""
+        method = getattr(ctx, "method", None)
+        if method not in ("tools/list", "initialize", "server/discover"):
             return await call_next(ctx)
         identity = self.identity(_headers_of(ctx))
         result = await call_next(ctx)
+        if method != "tools/list":
+            if isinstance(result, dict) and "instructions" in result:
+                result = {**result, "instructions": instructions_for(identity)}
+            return result
         if isinstance(result, dict) and isinstance(result.get("tools"), list):
             allowed = identity.scopes if identity else frozenset()
             result = {**result, "tools": [
@@ -751,6 +792,61 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+_HOST_VALUE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](?::[0-9]{1,5})?$")
+
+
+def expected_host_setting(value: str | None = None) -> str | None:
+    """The one public Host the server answers to behind a proxy
+    (``--expected-host`` or ``AGENT_HISTORY_MCP_EXPECTED_HOST``), lowercased;
+    None when unset. A value that is not a bare host[:port] is refused."""
+    raw = value if value is not None else (config._env("AGENT_HISTORY_MCP_EXPECTED_HOST", "") or "")
+    raw = raw.strip()
+    if not raw:
+        return None
+    if not _HOST_VALUE.match(raw):
+        raise ValueError(f"expected host {raw!r} must be a bare host or host:port")
+    return raw.lower()
+
+
+class HostGuard:
+    """ASGI wrapper for a server reached through a proxy under one public name.
+
+    The MCP SDK's DNS-rebinding check accepts only loopback Host values (it
+    answers 421 to anything else). With an expected Host configured, a request
+    must carry exactly one Host header equal to it and no Origin header at
+    all (browsers send Origin; the router does not); it is then passed on
+    with the loopback Host the SDK expects. Everything else is refused here,
+    before the SDK or the token check sees it. ``/healthz`` is exempt.
+    """
+
+    def __init__(self, app, expected: str, *, loopback: str) -> None:
+        self.app = app
+        self.expected = expected.lower()
+        self.loopback = loopback.encode("latin-1")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            # No websocket route exists behind this guard; refuse rather
+            # than pass an unchecked Host through if one is ever added.
+            return await send({"type": "websocket.close", "code": 1008})
+        if scope["type"] != "http" or scope.get("path") == "/healthz":
+            return await self.app(scope, receive, send)
+        headers = scope.get("headers", [])
+        hosts = [v for k, v in headers if k.lower() == b"host"]
+        if any(k.lower() == b"origin" for k, _ in headers):
+            return await _plain(send, 403, b'{"error":"origin not allowed"}\n',
+                                content_type=b"application/json")
+        if len(hosts) != 1:
+            return await _plain(send, 400, b'{"error":"exactly one Host header"}\n',
+                                content_type=b"application/json")
+        if hosts[0].decode("latin-1").strip().lower() != self.expected:
+            return await _plain(send, 421, b'{"error":"misdirected request"}\n',
+                                content_type=b"application/json")
+        rewritten = [(k, v) for k, v in headers if k.lower() != b"host"]
+        rewritten.append((b"host", self.loopback))
+        await self.app({**scope, "headers": rewritten}, receive, send)
+
+
 class BearerFrontDoor:
     """ASGI wrapper: no valid token, no MCP. ``/healthz`` answers without a
     token and says nothing but "ok"."""
@@ -765,10 +861,16 @@ class BearerFrontDoor:
                 return await _plain(send, 200, b"ok\n")
             headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                        for k, v in scope.get("headers", [])}
-            if self.gate.from_headers(headers) is None:
+            identity = self.gate.from_headers(headers)
+            if identity is None:
                 return await _plain(send, 401, b'{"error":"unauthorized"}\n',
                                     content_type=b"application/json",
                                     extra=[(b"www-authenticate", b"Bearer")])
+            if not identity.uses_mcp:
+                # An ingest-only token is a real identity, but MCP is not its
+                # route: refused here, before the SDK sees the request.
+                return await _plain(send, 403, b'{"error":"forbidden"}\n',
+                                    content_type=b"application/json")
         await self.app(scope, receive, send)
 
 
@@ -782,18 +884,22 @@ async def _plain(send, status: int, body: bytes, *,
     await send({"type": "http.response.body", "body": body})
 
 
-def http_app(gate: Gate, *, host: str = "127.0.0.1", path: str = "/mcp"):
+def http_app(gate: Gate, *, host: str = "127.0.0.1", path: str = "/mcp",
+             port: int = 8765, expected_host: str | None = None):
     """The ASGI app: bearer front door around a stateless, JSON-response
-    Streamable HTTP endpoint (one request, one answer — simple to proxy)."""
+    Streamable HTTP endpoint (one request, one answer — simple to proxy).
+    With ``expected_host``, a HostGuard sits in front of everything."""
     from .mcp_app import build_server
 
     server = build_server(gate)
     inner = server.streamable_http_app(streamable_http_path=path,
                                        stateless_http=True, json_response=True,
                                        host=host)
-    door = BearerFrontDoor(inner, gate)
-    door.server = server  # tests drive its session manager directly
-    return door
+    app = BearerFrontDoor(inner, gate)
+    if expected_host:
+        app = HostGuard(app, expected_host, loopback=f"127.0.0.1:{port}")
+    app.server = server  # tests drive its session manager directly
+    return app
 
 
 def _sdk_missing() -> int:
@@ -804,7 +910,7 @@ def _sdk_missing() -> int:
 
 
 def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
-          allow_non_loopback: bool = False) -> int:
+          allow_non_loopback: bool = False, expected_host: str | None = None) -> int:
     from .mcp_auth import TokenConfigError
 
     try:
@@ -816,6 +922,20 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
     except TokenConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    from .backup import pairing_blockers
+
+    # A restore revives old pairings, so a hub (or anything serving over
+    # HTTP) waits for an operator to re-pair. Local stdio use on a laptop is
+    # one user's own data, so it only warns.
+    blocked = pairing_blockers()
+    if blocked:
+        why = ("restored from a backup, so tokens and machine pairings must be "
+               "re-issued or checked: " + "; ".join(blocked) + ". Then run "
+               "`agent-history backup confirm-pairing` (with --tenant for a tenant).")
+        if transport != "stdio" or config.hub_mode():
+            print(f"error: {why}", file=sys.stderr)
+            return 1
+        print(f"warning: {why}", file=sys.stderr)
 
     if transport == "stdio":
         # No headers on stdio: the caller proves itself once, with a token in
@@ -824,6 +944,10 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
         identity = tokens.authenticate(token)
         if identity is None:
             print("error: stdio needs AGENT_HISTORY_MCP_TOKEN set to a valid token",
+                  file=sys.stderr)
+            return 1
+        if not identity.uses_mcp:
+            print("error: this token has no read or write scope, so no MCP tools",
                   file=sys.stderr)
             return 1
         from .mcp_app import build_server
@@ -842,9 +966,15 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
               "behind an authenticating, TLS-terminating proxy.", file=sys.stderr)
         return 1
 
+    try:
+        expected = expected_host_setting(expected_host)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
     import uvicorn
 
-    app = http_app(Gate(tokens), host=host)
+    app = http_app(Gate(tokens), host=host, port=port, expected_host=expected)
     print(f"agent-history mcp: http://{host}:{port}/mcp "
           f"({len(tokens)} token(s) from {tokens.path})", file=sys.stderr)
     # No access log: request lines carry nothing secret, but there is no need

@@ -9,7 +9,7 @@ from typing import Iterable
 
 import sqlite_vec
 
-from . import config, embed, sessions, timeaxis
+from . import config, embed, redact, sessions, timeaxis
 # Session identity helpers, re-exported: callers holding a store connection
 # reach them here.
 from .sessions import link_alias, resolve_session  # noqa: F401
@@ -181,6 +181,27 @@ def set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
     _set_meta(db, key, value)
 
 
+# How vectors are stored and compared: sqlite-vec vec0, float32, L2 distance.
+# Recorded in the index's meta; a store recording anything else is refused for
+# writing and restoring (its vectors would not be comparable with new ones).
+# Stores from before this key existed were all written this way.
+VECTOR_FORMAT = "vec0/float32/l2/v1"
+
+
+def vector_format_problem(db: sqlite3.Connection) -> str | None:
+    """Why vectors written now could not go into ``db`` (None when they can)."""
+    try:
+        stored = _get_meta(db, "vector_format")
+    except sqlite3.OperationalError:  # no meta table: nothing recorded yet
+        return None
+    if stored is None or stored == VECTOR_FORMAT:
+        return None
+    return (f"the index records vector format '{stored}', this version writes "
+            f"'{VECTOR_FORMAT}'; vectors in different formats are not comparable. "
+            "Use the agent-history version that wrote it, or rebuild with "
+            "`agent-history reindex`.")
+
+
 def open_for_write() -> tuple[sqlite3.Connection, int]:
     """Open (creating if needed) and return the connection plus vector dimension.
 
@@ -228,6 +249,11 @@ def open_for_write() -> tuple[sqlite3.Connection, int]:
         """
     )
 
+    problem = vector_format_problem(db)
+    if problem:  # before any migration or write
+        db.close()
+        raise StoreError(problem)
+
     _migrate(db)
     _ensure_fts(db)
 
@@ -243,6 +269,7 @@ def open_for_write() -> tuple[sqlite3.Connection, int]:
         )
         _set_meta(db, "model", wanted)
         _set_meta(db, "dimension", str(dimension))
+        _set_meta(db, "vector_format", VECTOR_FORMAT)
         db.commit()
         return db, dimension
 
@@ -253,6 +280,9 @@ def open_for_write() -> tuple[sqlite3.Connection, int]:
             f"Run `agent-history reindex` to rebuild, or set "
             f"AGENT_HISTORY_MODEL={stored_model} to keep using the existing index."
         )
+    if _get_meta(db, "vector_format") is None:  # a store from before the key
+        _set_meta(db, "vector_format", VECTOR_FORMAT)
+        db.commit()
     return db, int(stored_dim or 0)
 
 
@@ -269,15 +299,19 @@ def open_for_read(check_model: bool = True) -> sqlite3.Connection:
             f"no index at {path}. Run: agent-history index"
         )
     db = _raw_connect(path)
-    _migrate_for_reader(db)
-    stored_model = _get_meta(db, "model")
-    wanted = config.model()
-    if check_model and stored_model and stored_model != wanted:
-        raise StoreError(
-            f"index was built with model '{stored_model}' but '{wanted}' is "
-            f"configured; a query embedded with a different model cannot match.\n"
-            f"Run `agent-history reindex`, or set AGENT_HISTORY_MODEL={stored_model}."
-        )
+    try:
+        _migrate_for_reader(db)
+        stored_model = _get_meta(db, "model")
+        wanted = config.model()
+        if check_model and stored_model and stored_model != wanted:
+            raise StoreError(
+                f"index was built with model '{stored_model}' but '{wanted}' is "
+                f"configured; a query embedded with a different model cannot match.\n"
+                f"Run `agent-history reindex`, or set AGENT_HISTORY_MODEL={stored_model}."
+            )
+    except BaseException:
+        db.close()   # a refused open leaves no handle behind (Windows, mcp serve)
+        raise
     return db
 
 
@@ -291,7 +325,11 @@ def open_for_maintenance() -> sqlite3.Connection:
     if not path.exists():
         raise StoreError(f"no index at {path}. Run: agent-history index")
     db = _raw_connect(path)
-    _migrate_for_reader(db)
+    try:
+        _migrate_for_reader(db)
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
@@ -330,17 +368,30 @@ def orphaned_counts(db: sqlite3.Connection) -> tuple[int, int]:
     index is their only surviving copy: their source no longer exists on
     disk, or they came from an on-demand import (`agent-history import`)
     that no adapter re-reads. `db:<path>#<table>` origins are checked
-    against the database file path inside them.
+    against the database file path inside them. On a hub
+    (``AGENT_HISTORY_HUB=1``), chunks another machine shipped here always
+    count: their origin names a path on that machine, never one the hub
+    could re-read, so it is not looked up. Elsewhere a chunk stamped with
+    another machine name (this machine renamed, or AGENT_HISTORY_MACHINE
+    set later) is judged by its origin as before.
     """
     from pathlib import Path
 
+    from . import config
     from .adapters import IMPORT_ONLY_AGENTS
 
+    own = config.machine_id()
+    hub = config.hub_mode()
     rows = db.execute(
-        "SELECT agent, origin, count(*) FROM chunks GROUP BY agent, origin"
+        "SELECT agent, origin, machine, count(*) FROM chunks "
+        "GROUP BY agent, origin, machine"
     ).fetchall()
     chunks = origins = 0
-    for agent, origin, count in rows:
+    for agent, origin, machine, count in rows:
+        if hub and machine is not None and machine != own:
+            origins += 1
+            chunks += count
+            continue
         path = origin
         if origin.startswith("db:"):
             path = origin[3:].split("#", 1)[0]
@@ -383,7 +434,7 @@ def reset() -> None:
                 db.execute("DROP TABLE IF EXISTS sessions")
                 db.execute("DROP TABLE IF EXISTS session_aliases")
                 db.execute("DELETE FROM meta WHERE key IN "
-                           "('model', 'dimension', 'reembed_model')")
+                           "('model', 'dimension', 'reembed_model', 'vector_format')")
                 db.commit()
             finally:
                 db.close()
@@ -682,7 +733,10 @@ def _filter(rows: list[tuple], *, cwd: str | None, agent: str | None,
     if wanted:  # "," names no agent, so it narrows nothing
         rows = [r for r in rows if r[0] in wanted]
     if cwd:
-        rows = [r for r in rows if cwd in (r[3] or "")]
+        # A hub may hold cwd with the home written as ~ (see `ship`), so
+        # a filter naming the full home path matches that form too.
+        forms = {cwd, redact.home_tilde(cwd)}
+        rows = [r for r in rows if any(f in (r[3] or "") for f in forms)]
     # A NULL machine is a chunk indexed here before provenance existed.
     local = config.machine_id()
     if machine:
@@ -808,8 +862,9 @@ def session_summaries(
         where.append("c.agent = ?")
         params.append(agent)
     if cwd:
-        where.append("instr(c.cwd, ?) > 0")  # same substring rule as search
-        params.append(cwd)
+        # same substring rule as search, including the ~ form of a home path
+        where.append("(instr(c.cwd, ?) > 0 OR instr(c.cwd, ?) > 0)")
+        params.extend([cwd, redact.home_tilde(cwd)])
     return db.execute(
         f"SELECT c.agent, c.session_id, c.cwd, max(c.timestamp), {machine}, "
         "c.origin "

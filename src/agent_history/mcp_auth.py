@@ -10,8 +10,11 @@ file that must be ``0600`` and owned by the user running the server:
        "machine": "claude-ai"}
     ]}
 
-- ``scope``: ``read`` (``history_recall``, ``history_show``) and/or ``write``
-  (``history_record``). A write token cannot read and a read token cannot write.
+- ``scope``: ``read`` (``history_recall``, ``history_show``, ``history_fact_get``)
+  and/or ``write`` (``history_record``, ``history_note``, ``history_fact``). A
+  write token cannot read and a read token cannot write. ``ingest`` is a
+  separate privilege for batch upload: it opens no MCP tool at all, and the
+  HTTP front door refuses a token that has only ``ingest`` (403).
 - ``tenant``: the one tenant index this token opens (``null`` on a hub without
   tenants). Never taken from the request.
 - ``machine``: the provenance a write token's records are filed under (the
@@ -42,7 +45,9 @@ from pathlib import Path
 
 from . import config
 
-SCOPES = ("read", "write")
+SCOPES = ("read", "write", "ingest")
+# The scopes that open anything over MCP. ``ingest`` is deliberately not one.
+MCP_SCOPES = frozenset({"read", "write"})
 TOKEN_PREFIX = "ahmcp_"
 MIN_TOKEN_CHARS = 32
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
@@ -68,6 +73,11 @@ class Identity:
     def can(self, scope: str) -> bool:
         return scope in self.scopes
 
+    @property
+    def uses_mcp(self) -> bool:
+        """True when some MCP tool is open to this identity."""
+        return bool(self.scopes & MCP_SCOPES)
+
 
 def tokens_path() -> Path:
     raw = (config._env("AGENT_HISTORY_MCP_TOKENS", "") or "").strip()
@@ -82,17 +92,32 @@ def new_token() -> str:
     return TOKEN_PREFIX + secrets.token_urlsafe(32)
 
 
-def _check_file_mode(path: Path) -> None:
+def _check_file_mode(path: Path, st: os.stat_result | None = None) -> None:
     """Refuse a token file anyone but its owner could read or replace."""
     if config.WINDOWS:
         return
-    st = path.stat()
+    st = st or path.stat()
     if st.st_mode & 0o077:
         raise TokenConfigError(
             f"{path} must be mode 0600 (it is {oct(st.st_mode & 0o777)}); "
             f"run: chmod 600 {path}")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise TokenConfigError(f"{path} is not owned by the user running the server")
+
+
+Stamp = tuple
+
+
+def _stamp_of(st: os.stat_result, raw: bytes) -> Stamp:
+    """Which file, and which version of it. Device and inode catch an atomic
+    replace that keeps size and mtime; mode, owner and ctime catch a chmod or
+    chown, which leaves mtime alone. The content hash catches an in-place
+    rewrite that keeps size and mtime, which metadata alone cannot on
+    Windows (there ``st_ctime`` is the creation time and the file keeps its
+    index) nor on a filesystem with a coarse ctime. The file is a few
+    hundred bytes, so reading it on each check is cheap."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+            st.st_mode, st.st_uid, hashlib.sha256(raw).digest())
 
 
 def _parse_entry(raw: object, where: str) -> tuple[bytes, Identity]:
@@ -108,7 +133,8 @@ def _parse_entry(raw: object, where: str) -> tuple[bytes, Identity]:
     scopes = [scope] if isinstance(scope, str) else scope
     if (not isinstance(scopes, list) or not scopes
             or any(s not in SCOPES for s in scopes)):
-        raise TokenConfigError(f"{where} ({name}): scope must be read, write, or a list of them")
+        raise TokenConfigError(
+            f"{where} ({name}): scope must be read, write, ingest, or a list of them")
     tenant = raw.get("tenant")
     if tenant is not None and (not isinstance(tenant, str) or not config.valid_tenant(tenant)):
         raise TokenConfigError(f"{where} ({name}): invalid tenant {tenant!r}")
@@ -121,16 +147,31 @@ def _parse_entry(raw: object, where: str) -> tuple[bytes, Identity]:
 class TokenStore:
     """Token digests and the identity each maps to.
 
-    The file is re-read when its mtime changes, so adding or revoking a token
-    takes effect without a restart. A file that turns invalid keeps the last
-    good set in force rather than locking everyone out, or letting everyone in.
+    The file is re-read when it changes (a different file, size, times, mode
+    or owner), so adding or revoking a token takes effect without a restart.
+
+    When the file turns invalid (unreadable, too permissive, wrong owner,
+    malformed):
+
+    - on a hub (``AGENT_HISTORY_HUB``, or ``fail_closed=True``) every cached
+      token stops working at once, environment tokens included, until a valid
+      file is back: a file someone else can write is not trusted to have
+      revoked nothing.
+    - elsewhere the last good set stays in force, so a typo in a hand edit
+      does not lock a single-user setup out.
+
+    Either way nobody is let in on a file that failed to load.
     """
 
-    def __init__(self, path: Path | None = None, *, use_env: bool = True) -> None:
+    _FAILED: Stamp = (-1,)
+
+    def __init__(self, path: Path | None = None, *, use_env: bool = True,
+                 fail_closed: bool | None = None) -> None:
         self.path = path or tokens_path()
         self.use_env = use_env
+        self.fail_closed = config.hub_mode() if fail_closed is None else fail_closed
         self._entries: list[tuple[bytes, Identity]] = []
-        self._stamp: tuple[int, int] | None = None
+        self._stamp: Stamp | None = None
         self._lock = threading.Lock()
         self.reload(strict=True)
 
@@ -146,7 +187,7 @@ class TokenStore:
         if not _MACHINE.match(machine):
             raise TokenConfigError(f"AGENT_HISTORY_MCP_MACHINE: invalid machine {machine!r}")
         out = []
-        for scope in SCOPES:
+        for scope in ("read", "write"):
             var = f"AGENT_HISTORY_MCP_{scope.upper()}_TOKEN"
             token = (os.environ.get(var) or "").strip()
             if not token:
@@ -157,13 +198,26 @@ class TokenStore:
                         Identity(f"env-{scope}", frozenset([scope]), tenant, machine)))
         return out
 
-    def _file_entries(self) -> list[tuple[bytes, Identity]]:
-        if not self.path.exists():
-            return []
-        _check_file_mode(self.path)
+    def _file_entries(self) -> tuple[list[tuple[bytes, Identity]], Stamp | None]:
+        """The file's tokens and the stamp of exactly the bytes read: mode,
+        owner and identity come from the open descriptor, not a second
+        lookup of the path."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            fh = open(self.path, "rb")
+        except FileNotFoundError:
+            return [], None
+        except OSError as exc:
+            raise TokenConfigError(f"cannot read {self.path}: {exc}") from None
+        with fh:
+            try:
+                st = os.fstat(fh.fileno())
+                _check_file_mode(self.path, st)
+                raw = fh.read()
+            except OSError as exc:
+                raise TokenConfigError(f"cannot read {self.path}: {exc}") from None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
             raise TokenConfigError(f"cannot read {self.path}: {exc}") from None
         tokens = data.get("tokens") if isinstance(data, dict) else None
         if not isinstance(tokens, list):
@@ -172,24 +226,31 @@ class TokenStore:
         names = [i.name for _, i in entries]
         if len(set(names)) != len(names):
             raise TokenConfigError(f"{self.path}: duplicate token name")
-        return entries
+        return entries, _stamp_of(st, raw)
 
-    def _file_stamp(self) -> tuple[int, int] | None:
+    def _file_stamp(self) -> Stamp | None:
         try:
-            st = self.path.stat()
-        except OSError:
+            with open(self.path, "rb") as fh:
+                return _stamp_of(os.fstat(fh.fileno()), fh.read())
+        except FileNotFoundError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return self._FAILED  # never equal to a good stamp: try again
 
     def reload(self, strict: bool = False) -> None:
-        stamp = self._file_stamp()
-        try:
-            entries = self._file_entries() + self._env_entries()
-        except TokenConfigError:
-            if strict:
-                raise
-            return  # keep the last good set
+        # Read and swap under one lock, so two concurrent reloads cannot
+        # finish out of order and put back an older set with its older stamp.
         with self._lock:
+            try:
+                file_entries, stamp = self._file_entries()
+                entries = file_entries + self._env_entries()
+            except TokenConfigError:
+                if strict:
+                    raise
+                if self.fail_closed:
+                    self._entries = []
+                    self._stamp = self._FAILED  # re-checked on every call
+                return  # elsewhere: keep the last good set
             self._entries = entries
             self._stamp = stamp
 
@@ -201,7 +262,7 @@ class TokenStore:
     def authenticate(self, token: str | None) -> Identity | None:
         """The identity for ``token``, or None. Every stored digest is
         compared, in constant time, whatever matches first."""
-        if self._file_stamp() != self._stamp:
+        if self._stamp == self._FAILED or self._file_stamp() != self._stamp:
             self.reload()
         if not token:
             return None
@@ -253,7 +314,7 @@ def _write_file(path: Path, tokens: list[dict]) -> None:
             path.parent.chmod(0o700)
     tmp =path.with_name(f".{path.name}.{os.getpid()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(tmp, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(tmp, flags, 0o600), "w", encoding="utf-8", newline="\n") as fh:
         json.dump({"tokens": tokens}, fh, indent=2)
         fh.write("\n")
     os.replace(tmp, path)

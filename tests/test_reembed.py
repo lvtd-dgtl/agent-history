@@ -146,3 +146,32 @@ def test_reembed_refuses_while_an_index_run_holds_the_lock(orphaned_index,
     assert "lock" in capsys.readouterr().err
     # And with the lock free again, it proceeds.
     assert index.run_reembed() == 0
+
+def test_reindex_counts_another_machines_chunks_even_if_the_path_exists_here(
+        transcripts, fake_embed, capsys, monkeypatch):
+    # On a hub, a shipped chunk's origin names a path on the shipper. If the
+    # same path happens to exist here, the chunk still cannot be rebuilt.
+    path = transcripts("proj", "s", [msg("user", "a transcript shipped from the laptop")])
+    assert index.run() == 0
+    db, _ = store.open_for_write()
+    db.execute("UPDATE chunks SET machine = 'laptop'")
+    db.commit()
+    db.close()
+    assert path.exists()
+    monkeypatch.setenv("AGENT_HISTORY_HUB", "1")
+    db = store.open_for_read()
+    assert store.orphaned_counts(db) == (1, 1)
+    db.close()
+
+
+def test_a_renamed_laptop_can_still_reindex(transcripts, fake_embed, monkeypatch):
+    # Off a hub, a chunk stamped with an old machine name is judged by its
+    # origin: the transcript is still here, so reindex goes ahead.
+    monkeypatch.setenv("AGENT_HISTORY_MACHINE", "oldname")
+    transcripts("proj", "s", [msg("user", "a transcript still on disk after a rename")])
+    assert index.run() == 0
+    monkeypatch.setenv("AGENT_HISTORY_MACHINE", "newname")
+    db = store.open_for_read()
+    assert store.orphaned_counts(db) == (0, 0)
+    db.close()
+    assert index.run(reindex=True) == 0

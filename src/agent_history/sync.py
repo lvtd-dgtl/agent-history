@@ -173,12 +173,22 @@ def sync_files(files: list[Path], *, adapter=None, do_ship: bool | None = None,
                     _log("ship lock busy; will retry")
                     return False
                 config.secure_file(config.ship_lock_path())
+                try:
+                    # sync ships only to the ssh destination: its own policy
+                    # (AGENT_HISTORY_SHIP_POLICY_SSH), never the http one.
+                    policy = ship.ssh_policy()
+                except ship.policy_mod.PolicyError as exc:
+                    # Fail closed: a broken policy never means "ship all".
+                    _log(f"ship skipped: {exc}")
+                    return False
                 outbox = ship._outbox()
                 for stale in outbox.glob(".*.part"):
                     stale.unlink(missing_ok=True)
                 state.settle(outbox)
                 ship.migrate_portable(state)    # once; a no-op afterwards
-                batches = ship.Batches(state, outbox, False)
+                batches = ship.Batches(state, outbox, False, policy=policy,
+                                       rewrite_home=config._truthy(
+                                           "AGENT_HISTORY_SHIP_TILDE_HOME"))
                 for r in records:
                     batches.add(agent=r.agent, origin=r.origin,
                                 session_id=r.session_id, cwd=r.cwd,
@@ -188,7 +198,8 @@ def sync_files(files: list[Path], *, adapter=None, do_ship: bool | None = None,
                                 fork_of=r.fork_of)
                 batches.flush()
                 new = batches.new
-                ok, shipped, left = ship.deliver(state, outbox, dest)
+                ok, shipped, left = ship.deliver(state, outbox, dest,
+                                                 policy=policy)
                 if not ok or left:
                     _log(f"hub unreachable; {left} batch(es) queued in outbox")
 
