@@ -610,3 +610,47 @@ def test_notes_and_facts_indexed_after_the_backup_are_re_queued(hub, fake_embed,
         assert db.execute("SELECT count(*) FROM notes").fetchone()[0] == 2
     finally:
         db.close()
+
+
+@posix_only
+def test_a_pending_batch_restore_cannot_put_back_is_still_accounted_for(
+        hub, fake_embed, tmp_path, monkeypatch, capsys):
+    import shutil
+
+    seed_hub(hub, fake_embed)            # b2 is pending at backup time
+    made = backup.snapshot("before reindex", kind="operation")
+    assert index.run() == 0              # b2 indexed since: now archived
+    assert (hub / ".processed" / "laptop" / "b2.jsonl").exists()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    shutil.rmtree(hub / "laptop")
+    (hub / "laptop").symlink_to(outside, target_is_directory=True)
+    as_root(monkeypatch)
+    capsys.readouterr()
+    backup.restore(made)
+    err = capsys.readouterr().err
+    assert list(outside.iterdir()) == []
+    assert (hub / ".processed" / "laptop" / "b2.jsonl").exists()
+    left = [l for l in err.splitlines() if "left" in l and ".processed" in l]
+    assert left and "laptop" in left[0], err
+
+
+@posix_only
+def test_a_pending_batch_whose_copy_fails_is_re_queued_from_the_archive(
+        hub, fake_embed, monkeypatch, capsys):
+    from agent_history import backup as backup_module
+
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("before reindex", kind="operation")
+    assert index.run() == 0
+    real = backup_module._Inbox._create
+
+    def refuse_b2(self, parent, name):
+        if name == "b2.jsonl":
+            raise PermissionError(13, "Permission denied")
+        return real(self, parent, name)
+
+    monkeypatch.setattr(backup_module._Inbox, "_create", refuse_b2)
+    backup.restore(made)
+    assert (hub / "laptop" / "b2.jsonl").exists(), "re-queued from .processed"
+    assert not (hub / ".processed" / "laptop" / "b2.jsonl").exists()

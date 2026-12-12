@@ -421,6 +421,15 @@ def _known_names(manifest: dict) -> set[str]:
     return _processed_names(manifest) | pending
 
 
+def _files_under(src: Path, rel: str) -> set[str]:
+    """Relative paths of the regular files under a backup directory."""
+    out: set[str] = set()
+    for path in src.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            out.add(f"{rel}/{path.relative_to(src).as_posix()}")
+    return out
+
+
 def _as_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
@@ -453,6 +462,7 @@ class _Inbox:
     def __init__(self, path: Path):
         self.path = path
         self.problems = 0
+        self.missed: set[str] = set()   # backup files not put back (rel paths)
         self.root = None
         self.like: os.stat_result | None = None
 
@@ -601,6 +611,7 @@ class _Inbox:
                 return False
             except OSError as exc:
                 self._skip(rel, self._why(parent, name, exc))
+                self.missed.add(rel)
                 return False
             try:
                 with os.fdopen(os.dup(fd), "wb") as out:
@@ -630,6 +641,7 @@ class _Inbox:
             if entry.is_dir(follow_symlinks=False):
                 child = self.subdir(parent, entry.name, sub, create=True)
                 if child is None:
+                    self.missed.update(_files_under(Path(entry.path), sub))
                     continue
                 try:
                     copied += self.restore_tree(Path(entry.path), child, sub)
@@ -732,7 +744,9 @@ def _restore_inbox(backed_up: Path, inbox: Path, known: set[str]) -> None:
             return
         restored = writer.restore_tree(backed_up)
         print(f"inbox: put back {restored} file(s) into {inbox}", file=sys.stderr)
-        batches, records = writer.requeue(known)
+        # A pending file the copy could not put back is re-queued from the
+        # archive instead (or named as left there), never silently lost.
+        batches, records = writer.requeue(known - writer.missed)
         print(f"inbox: re-queued {batches} batch(es) and {records} note/fact file(s) "
               "indexed after the backup was made", file=sys.stderr)
     except OSError as exc:
