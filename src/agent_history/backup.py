@@ -68,15 +68,27 @@ STAMP = ".written-by"
 PARTIAL = ".partial-"
 IN_USE = ".in-use"          # in a backup an operation still depends on
 IN_USE_HOURS = 24           # after which a pin left by a crash no longer counts
+INBOX = "inbox"             # a hub's inbox, inside a backup
+PAIRING_MARKER = ".restored-needs-pairing"
 DEFAULT_KEEP = 5            # backups made before an operation, per data home
 UPGRADE_KEEP = 2            # backups made before a new version's first write
 SPACE_MARGIN = 64 * 2**20   # free space to leave beyond the copy itself
 LOCK_TIMEOUT = 600          # seconds to wait for another backup
 TOKEN_FILE = "mcp-tokens.json"
 OUTBOXES = ("outbox", "facts-outbox", "notes-outbox")
-INBOX = "inbox"                       # a hub's inbox, inside a backup
-PAIRING_MARKER = ".restored-needs-pairing"
-_DEST_OUTBOX = re.compile(r"^outbox-[a-z0-9][a-z0-9-]{0,39}$")  # per-destination
+
+
+def outboxes() -> list[str]:
+    """OUTBOXES plus each ship destination's own ``outbox-<name>``."""
+    home = config.data_home()
+    extra = sorted(p.name for p in home.glob("outbox-*") if p.is_dir()) \
+        if home.is_dir() else []
+    return [*OUTBOXES, *extra]
+
+
+def _is_outbox(name: str) -> bool:
+    return name in OUTBOXES or (name.startswith("outbox-") and "/" not in name
+                                and "\\" not in name and ".." not in name)
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _FAILURES = (OSError, sqlite3.Error, shutil.Error)
 
@@ -292,13 +304,11 @@ def _copy_db(src: Path, dst: Path) -> None:
 
 
 def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
-               listing: dict | None = None, prefix: str = "",
                skip: Path | None = None, chmod_existing: bool = True) -> int:
     """Copy a queue directory file by file. Files can be uploaded and removed
     while this runs; those, partial (hidden or ``.part``) files and symlinks
     are skipped, as is the directory ``skip`` (a backup root inside it).
-    ``listing`` collects each copied file's size and SHA-256 under
-    ``prefix/<relative posix path>``. Returns how many files were copied."""
+    Returns how many files were copied."""
     copied = 0
     skip = skip.resolve() if skip else None
     for folder, dirs, files in os.walk(src):
@@ -320,11 +330,20 @@ def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
                 continue
             config.secure_file(dest)
             copied += 1
-            if listing is not None:
-                rel = (base / name).relative_to(src).as_posix()
-                listing[f"{prefix}/{rel}" if prefix else rel] = {
-                    "bytes": dest.stat().st_size, "sha256": _sha256(dest)}
     return copied
+
+
+def _listing(work: Path, names: list[str]) -> dict[str, dict]:
+    """Size and SHA-256 of every file a backup holds besides its stores,
+    by posix path inside the backup."""
+    out: dict[str, dict] = {}
+    for name in names:
+        top = work / name
+        files = [top] if top.is_file() else sorted(p for p in top.rglob("*") if p.is_file())
+        for path in files:
+            out[path.relative_to(work).as_posix()] = {
+                "bytes": path.stat().st_size, "sha256": _sha256(path)}
+    return out
 
 
 def _tree_bytes(path: Path) -> int:
@@ -336,16 +355,6 @@ def _tree_bytes(path: Path) -> int:
             except OSError:
                 continue
     return total
-
-
-def _outboxes() -> list[str]:
-    """The data home's queue directories: the fixed ones, then one
-    ``outbox-<destination>/`` per extra shipping destination."""
-    home = config.data_home()
-    extra = sorted(p.name for p in home.glob("outbox-*")
-                   if _DEST_OUTBOX.match(p.name) and p.is_dir() and not p.is_symlink()) \
-        if home.is_dir() else []
-    return list(OUTBOXES) + extra
 
 
 def _hub_inbox() -> Path | None:
@@ -415,7 +424,6 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
                 damaged.append(f"{path.name} ({info['integrity']})")
             entries[path.name] = {**info, "sha256": _sha256(copy)}
         extras = []
-        contents: dict[str, dict] = {}   # every file that is not a store
         from .mcp_auth import tokens_path
 
         token = tokens_path()  # $AGENT_HISTORY_MCP_TOKENS, else the data home's
@@ -423,17 +431,17 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
             shutil.copy2(token, work / TOKEN_FILE)
             config.secure_file(work / TOKEN_FILE)
             extras.append(TOKEN_FILE)
-            contents[TOKEN_FILE] = {"bytes": (work / TOKEN_FILE).stat().st_size,
-                                    "sha256": _sha256(work / TOKEN_FILE)}
-        for box in _outboxes():
+        for box in outboxes():
             source = config.data_home() / box
             if source.is_dir():
-                _copy_tree(source, work / box, listing=contents, prefix=box)
+                _copy_tree(source, work / box)
                 extras.append(box)
+
         if inbox:
             # Pending batches, the .processed archive, notes/ and facts/.
-            _copy_tree(inbox, work / INBOX, listing=contents, prefix=INBOX, skip=base)
+            _copy_tree(inbox, work / INBOX, skip=base)
             extras.append(INBOX)
+        contents = _listing(work, extras)  # every file that is not a store
         manifest = {
             "format": 1, "name": final.name, "reason": reason, "label": label,
             "kind": kind, "manual": kind == "manual",
@@ -951,17 +959,9 @@ def restore(path: Path) -> Path | None:
                               "there for recovery by hand)", file=sys.stderr)
                         continue
                     _copy_db(path / name, home / name)
-                for box in extras:
-                    if ((box in OUTBOXES or _DEST_OUTBOX.match(box))
-                            and (path / box).is_dir()):
+                for box in [e for e in manifest.get("extras", []) if _is_outbox(e)]:
+                    if (path / box).is_dir():
                         _copy_tree(path / box, home / box, only_missing=True)
-                if INBOX in extras and (path / INBOX).is_dir():
-                    # Missing files only, and the live inbox's own directory
-                    # modes left alone (its uploader may need them).
-                    restored = _copy_tree(path / INBOX, inbox, only_missing=True,
-                                          chmod_existing=False)
-                    print(f"inbox: put back {restored} file(s) into {inbox}",
-                          file=sys.stderr)
                 # The data is now as the backup's version wrote it: so is the
                 # stamp, or none when unknown, and a newer version's next
                 # write makes its safety copy again before migrating.
@@ -972,6 +972,14 @@ def restore(path: Path) -> Path | None:
                     os.replace(tmp, stamp)
                 else:
                     stamp.unlink(missing_ok=True)
+
+                if INBOX in extras and (path / INBOX).is_dir():
+                    # Missing files only, and the live inbox's own directory
+                    # modes left alone (its uploader may need them).
+                    restored = _copy_tree(path / INBOX, inbox, only_missing=True,
+                                          chmod_existing=False)
+                    print(f"inbox: put back {restored} file(s) into {inbox}",
+                          file=sys.stderr)
                 _mark_pairing(path)
             except _FAILURES as exc:
                 raise BackupError(
