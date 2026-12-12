@@ -9,7 +9,7 @@ from typing import Iterable
 
 import sqlite_vec
 
-from . import config, embed, sessions, timeaxis
+from . import config, embed, redact, sessions, timeaxis
 # Session identity helpers, re-exported: callers holding a store connection
 # reach them here.
 from .sessions import link_alias, resolve_session  # noqa: F401
@@ -682,7 +682,10 @@ def _filter(rows: list[tuple], *, cwd: str | None, agent: str | None,
     if wanted:  # "," names no agent, so it narrows nothing
         rows = [r for r in rows if r[0] in wanted]
     if cwd:
-        rows = [r for r in rows if cwd in (r[3] or "")]
+        # A hub may hold cwd with the home written as ~ (see `ship`), so
+        # a filter naming the full home path matches that form too.
+        forms = {cwd, redact.home_tilde(cwd)}
+        rows = [r for r in rows if any(f in (r[3] or "") for f in forms)]
     # A NULL machine is a chunk indexed here before provenance existed.
     local = config.machine_id()
     if machine:
@@ -808,8 +811,9 @@ def session_summaries(
         where.append("c.agent = ?")
         params.append(agent)
     if cwd:
-        where.append("instr(c.cwd, ?) > 0")  # same substring rule as search
-        params.append(cwd)
+        # same substring rule as search, including the ~ form of a home path
+        where.append("(instr(c.cwd, ?) > 0 OR instr(c.cwd, ?) > 0)")
+        params.extend([cwd, redact.home_tilde(cwd)])
     return db.execute(
         f"SELECT c.agent, c.session_id, c.cwd, max(c.timestamp), {machine}, "
         "c.origin "

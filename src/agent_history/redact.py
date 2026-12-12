@@ -41,6 +41,14 @@ _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     # 1Password service-account tokens: `ops_` + a long base64url body. The
     # length floor keeps names like the Linux user `ops_1a2b3c4d` intact.
     ("onepassword_token", re.compile(r"\bops_[A-Za-z0-9+/=_-]{40,}"), 0),
+    # age identities: a native X25519 secret key (bech32, upper case) and a
+    # plugin identity such as AGE-PLUGIN-YUBIKEY-1... .
+    ("age_secret_key", re.compile(
+        r"\bAGE-(?:SECRET-KEY|PLUGIN-[A-Z0-9]+(?:-[A-Z0-9]+)*)-1[0-9A-Z]{20,}"), 0),
+    # Boat API keys and tokens: `boat_` + a base62 body (64 characters in
+    # the keys the boat CLI issues; `boat api-key list` shows the prefix).
+    # The floor keeps identifiers like boat_api_url intact.
+    ("boat_key", re.compile(r"\bboat_[A-Za-z0-9]{32,}"), 0),
     # Scribe agent keys.
     ("scribe_key", re.compile(r"\bscrb_agt_[A-Za-z0-9_-]{16,}"), 0),
     ("jwt", re.compile(
@@ -161,3 +169,38 @@ def redact(text: str) -> tuple[str, Counter[str]]:
     """Redact a whole string; returns the new text and per-class counts."""
     found = spans(text)
     return apply(text, found), Counter(cls for _, _, cls in found)
+
+
+# ------------------------------------------------------------- home prefixes
+
+# A user's home at the start of a path: POSIX (/home/<u>, /Users/<u>, /root),
+# WSL's view of a Windows profile (/mnt/<drive>/Users/<u>) and Windows
+# itself (C:\\Users\\<u> or C:/Users/<u>). An optional scheme such as the
+# ``db:`` some adapters put before a path is kept.
+_HOME = re.compile(
+    r"^(?P<pre>(?:[A-Za-z][A-Za-z0-9+.-]+:(?://)?)?)"
+    r"(?P<home>/home/[^/\\]+|/Users/[^/\\]+|/root"
+    r"|/mnt/[A-Za-z]/(?i:users)/[^/\\]+"
+    r"|[A-Za-z]:[\\/](?i:users)[\\/][^/\\]+)"
+    r"(?=$|[/\\])")
+
+
+def home_tilde(path: str, home: str | None = None) -> str:
+    """``path`` with a leading home directory written as ``~``.
+
+    Matches the usual home layouts on any OS (so a Windows path shipped from
+    WSL is rewritten too) and also ``home``, this account's own home, when
+    it lives somewhere else. Everything after the home is kept as it was,
+    separators included. Not a home: returned unchanged."""
+    if not isinstance(path, str) or not path:
+        return path
+    match = _HOME.match(path)
+    if match:
+        return match.group("pre") + "~" + path[match.end():]
+    if home and len(home.rstrip("/\\")) > 1:
+        home = home.rstrip("/\\")
+        for pre in ("", "db:", "file://"):
+            if path.startswith(pre + home) and (
+                    len(path) == len(pre + home) or path[len(pre + home)] in "/\\"):
+                return pre + "~" + path[len(pre + home):]
+    return path
