@@ -62,7 +62,9 @@ def record_hash(agent: str, origin: str, session_id: str, timestamp: str,
     be forged by text that happens to contain a separator."""
     payload = json.dumps([agent, origin, session_id, timestamp, role, text],
                          ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    # surrogatepass: the same bytes as plain UTF-8 for every valid string; a
+    # lone surrogate (which no hub accepts) gets a hash instead of a crash.
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def portable_hash(agent: str, origin: str, session_id: str, timestamp: str,
@@ -329,6 +331,57 @@ REJECT_BACKOFF = (15 * 60, 60 * 60, 4 * 3600, 24 * 3600)
 TOO_BIG = ".too-big"
 
 
+# ------------------------------------------------- what an http hub accepts
+
+# Agents that are not transcripts: an http (SessionHull M1) hub refuses the
+# whole batch if any line carries one, whatever the ship policy says.
+NOT_TRANSCRIPTS = frozenset({"fact", "note", "job", "facts", "notes", "jobs"})
+_ROLES = frozenset({"user", "assistant", "system", "tool"})
+_STRINGS = ("agent", "session_id", "timestamp", "origin", "cwd", "text")
+
+
+def contract_problem(line: dict) -> str | None:
+    """Why an http hub would refuse ``line`` (and with it the whole batch),
+    or None. The rules of SessionHull's FORMAT 1 validator, less the machine
+    check (the token decides that): a transcript agent; the six core fields
+    strings (``cwd``/``origin`` may be empty, ``agent``/``text`` not blank);
+    a known role; no ``\\x1f`` in agent, session id or origin; optional
+    fields of the right type; ``session_uid`` a canonical UUID; the line
+    encodable as strict UTF-8 without NaN."""
+    if type(line.get("v")) is not int or line["v"] != FORMAT:
+        return "v"
+    if line.get("agent") in NOT_TRANSCRIPTS:
+        return "not_transcript"
+    for key in _STRINGS:
+        if not isinstance(line.get(key), str):
+            return key
+    if not line["agent"].strip():
+        return "agent"
+    if not line["text"].strip():
+        return "text"
+    if line.get("role") not in _ROLES:
+        return "role"
+    if any("\x1f" in line[k] for k in ("agent", "session_id", "origin")):
+        return "separator"
+    for key in ("agent_id", "agent_type", "fork_of"):
+        if key in line and not isinstance(line[key], str):
+            return key
+    if type(line.get("sidechain", False)) is not bool:
+        return "sidechain"
+    if "session_uid" in line and not sessions.valid_uid(line["session_uid"]):
+        return "session_uid"
+    aliases = line.get("aliases", [])
+    if not isinstance(aliases, list) or not all(
+            isinstance(pair, list) and len(pair) == 2
+            and all(isinstance(x, str) for x in pair) for pair in aliases):
+        return "aliases"
+    try:
+        json.dumps(line, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError):
+        return "encoding"
+    return None
+
+
 # --------------------------------------------------------------------- batches
 
 class Batches:
@@ -341,12 +394,15 @@ class Batches:
     BATCH_LINES lines. A single record whose line alone is over
     ``max_bytes`` is never split: with ``refuse_oversize`` it is refused
     (counted, and recorded in the state so it is not collected again),
-    otherwise it goes in a batch of its own."""
+    otherwise it goes in a batch of its own. With ``contract`` (an http
+    destination) ``cwd`` and ``origin`` always go as strings, and a record
+    the hub would refuse (``contract_problem``) is never queued: it is
+    counted and recorded in ``dropped`` as ``invalid:<why>``."""
 
     def __init__(self, state: State, outbox: Path, dry_run: bool,
                  prefix: str = "", *, policy: "policy_mod.Policy | None" = None,
                  rewrite_home: bool = False, max_bytes: int | None = None,
-                 refuse_oversize: bool = False) -> None:
+                 refuse_oversize: bool = False, contract: bool = False) -> None:
         self.state = state
         self.outbox = outbox
         self.dry_run = dry_run
@@ -357,6 +413,8 @@ class Batches:
         self.rewrite_home = rewrite_home
         self.max_bytes = MAX_BATCH_BYTES if max_bytes is None else max_bytes
         self.refuse_oversize = refuse_oversize
+        self.contract = contract
+        self.invalid: Counter[str] = Counter()
         self.home = os.path.expanduser("~")
         self.machine = config.machine_id()
         self.pending: list[tuple[str, str]] = []   # (hash, json line)
@@ -452,6 +510,16 @@ class Batches:
         for key, value in (extra or {}).items():
             if key not in line:
                 line[key] = _redact_values(value, found)
+        if self.contract:
+            for key in ("cwd", "origin"):
+                if not isinstance(line[key], str):
+                    line[key] = ""
+            why = contract_problem(line)
+            if why:
+                self.invalid[why] += 1
+                if not self.dry_run:
+                    self.state.drop(digest, f"invalid:{why}")
+                return digest
         encoded = json.dumps(line, ensure_ascii=False)
         size = len(encoded.encode("utf-8")) + 1   # with its newline
         if size > self.max_bytes and self.refuse_oversize:
@@ -631,7 +699,8 @@ def upload(files: list[Path], dest: str, key: str | None) -> bool:
 # ------------------------------------------------------------- re-checking
 
 def recheck(state: State, outbox: Path, files: list[Path],
-            policy: "policy_mod.Policy") -> tuple[list[Path], Counter]:
+            policy: "policy_mod.Policy", contract: bool = False
+            ) -> tuple[list[Path], Counter]:
     """Apply ``policy`` to batches already waiting in the outbox.
 
     A batch whose every line is still allowed is sent as it is (same bytes,
@@ -661,7 +730,11 @@ def recheck(state: State, outbox: Path, files: list[Path],
             if not isinstance(rec, dict):
                 verdicts.append("unreadable")
                 continue
-            verdicts.append(_line_verdict(policy, rec, projects.get(i)))
+            why = _line_verdict(policy, rec, projects.get(i))
+            if not why and contract:
+                bad = contract_problem(rec)
+                why = f"invalid:{bad}" if bad else None
+            verdicts.append(why)
         if not any(verdicts):
             keep.append(path)
             continue
@@ -671,7 +744,8 @@ def recheck(state: State, outbox: Path, files: list[Path],
             if why:
                 dropped[why] += 1
                 if mapped and i in hashes:
-                    state.drop(hashes[i], f"policy:{why}", commit=False)
+                    reason = why if why.startswith("invalid:") else f"policy:{why}"
+                    state.drop(hashes[i], reason, commit=False)
         new_path = None
         if allowed:
             name = f"{path.stem}-p{uuid.uuid4().hex[:6]}.jsonl"
@@ -889,7 +963,8 @@ def _run_locked(dests: list[config.Destination], dry_run: bool, backfill: bool,
                 starts.append(_backfill_start(state, policy, dry_run))
             batches = Batches(state, outbox, dry_run, policy=policy,
                               rewrite_home=rewrite_home(dest),
-                              refuse_oversize=dest.kind == "http")
+                              refuse_oversize=dest.kind == "http",
+                              contract=dest.kind == "http")
             plans.append(_Plan(dest, state, outbox, batches, policy))
         if not plans:
             return 1
@@ -926,6 +1001,10 @@ def _report_and_deliver(p: _Plan, dry_run: bool) -> bool:
         print(f"  not allowed by the ship policy: {sum(batches.denied.values())} "
               "(" + ", ".join(f"{n} by {why}" for why, n in
                               batches.denied.most_common()) + ")")
+    if batches.invalid:
+        print(f"  not sent, the hub would refuse them: {sum(batches.invalid.values())} "
+              "(" + ", ".join(f"{n} {why}" for why, n in batches.invalid.most_common())
+              + ")")
     if batches.oversized:
         print(f"  refused {batches.oversized} record(s) whose line alone is over "
               f"{batches.max_bytes} bytes (never split; see `ship --status`)")
@@ -1013,7 +1092,7 @@ def deliver_http(state: State, outbox: Path, dest: config.Destination,
     from . import ship_http
 
     name = _prefix(dest)
-    leftovers, dropped = recheck(state, outbox, leftovers, policy)
+    leftovers, dropped = recheck(state, outbox, leftovers, policy, contract=True)
     _report_dropped(dropped)
     ok, settled, now = True, 0, time.time()
     work = deque(leftovers)
@@ -1152,6 +1231,7 @@ def destination_status(dest: config.Destination) -> dict:
                               if outbox.is_dir() else 0)
     path = config.ship_state_path(dest.name)
     out.update(queued=0, shipped=0, held=[], refused_oversized=0, refused_too_big=0,
+               refused_invalid=0,
                dropped_by_policy=0, last_receipt=None)
     if not path.exists():
         return out
@@ -1168,6 +1248,8 @@ def destination_status(dest: config.Destination) -> dict:
             "SELECT count(*) FROM dropped WHERE reason = 'oversized'") or 0
         out["refused_too_big"] = scalar(
             "SELECT count(*) FROM dropped WHERE reason = 'too_big'") or 0
+        out["refused_invalid"] = scalar(
+            "SELECT count(*) FROM dropped WHERE reason LIKE 'invalid:%'") or 0
         out["dropped_by_policy"] = scalar(
             "SELECT count(*) FROM dropped WHERE reason LIKE 'policy:%'") or 0
         out["last_receipt"] = scalar("SELECT max(received_at) FROM receipts")
@@ -1202,6 +1284,9 @@ def status_lines(dests: list[config.Destination]) -> list[str]:
         if st["refused_too_big"]:
             lines.append(f"  {st['refused_too_big']} record(s) refused by the hub "
                          "as too big (HTTP 413 on a single line)")
+        if st["refused_invalid"]:
+            lines.append(f"  {st['refused_invalid']} record(s) not sent: the hub "
+                         "would refuse them (not a transcript, or malformed)")
         if st["dropped_by_policy"]:
             lines.append(f"  {st['dropped_by_policy']} record(s) dropped from "
                          "waiting batches by the ship policy")

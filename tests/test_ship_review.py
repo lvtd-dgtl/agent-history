@@ -258,3 +258,98 @@ def test_an_http_batch_gone_without_a_receipt_is_collected_again(
     assert ship.run() == 0
     assert len(http_hub.records()) == 3
     assert _db().execute("SELECT count(*) FROM receipts").fetchone()[0] == 1
+
+
+# ----------------------- 7. an http batch holds only lines the hub accepts
+
+_hub_accepts = fakehub.accepts
+
+
+_MIX = [
+    dict(agent="fact", origin="", session_id="fact:1", cwd="", role="user",
+         text="a fact that must never reach an http hub"),
+    dict(agent="note", origin="", session_id="note:1", cwd="", role="user",
+         text="a note that must never reach an http hub"),
+    dict(agent="job", origin="/jobs/j1", session_id="j1", cwd="/work", role="user",
+         text="a job record that must never reach an http hub"),
+    dict(agent="jobs", origin="/jobs/j2", session_id="j2", cwd="/work", role="user",
+         text="another job record"),
+    dict(agent="docs", origin="/work/RUNBOOK.md", session_id="doc:RUNBOOK.md",
+         cwd=None, role="user", text="a doc record with no cwd at all"),
+    dict(agent="claude-code", origin=None, session_id="memory:x", cwd=None,
+         role="user", text="a memory record with no cwd or origin"),
+    dict(agent="claude-code", origin="/work/s.jsonl", session_id="s1", cwd="/work",
+         role="assistant", text="an ordinary transcript line"),
+    dict(agent="claude-code", origin="/work/s.jsonl", session_id="s1", cwd="/work",
+         role="narrator", text="a role the hub does not know"),
+    dict(agent="claude-code", origin="/work/s.jsonl", session_id="s\x1f1",
+         cwd="/work", role="user", text="a unit separator in the session id"),
+    dict(agent="claude-code", origin="/work/s.jsonl", session_id="s1", cwd="/work",
+         role="user", text="   "),
+    dict(agent="claude-code", origin="/work/s.jsonl", session_id="s1", cwd="/work",
+         role="user", text="a claimed uid that is not canonical",
+         session_uid="NOT-A-UUID"),
+    dict(agent="claude-code", origin="/work/s.jsonl", session_id="s1", cwd="/work",
+         role="user", text="a lone surrogate \ud800 in the text"),
+]
+
+
+def test_an_http_batch_holds_only_lines_the_hub_accepts(tmp_path):
+    star = policy.load(_policy(tmp_path, agents=["*"], projects=["*"]))
+    state = ship.State.open(writable=True, dest="hub")
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    batches = ship.Batches(state, outbox, False, policy=star, rewrite_home=True,
+                           refuse_oversize=True, contract=True)
+    for i, rec in enumerate(_MIX):
+        batches.add(timestamp=f"2026-01-01T00:00:{i:02d}Z", **rec)
+    batches.flush()
+    lines = [line for f in outbox.glob("*.jsonl") for line in f.read_text().splitlines()]
+    assert lines and all(_hub_accepts(line, config.machine_id()) for line in lines)
+    sent = [json.loads(line) for line in lines]
+    assert sorted(r["text"] for r in sent) == sorted([
+        "a doc record with no cwd at all", "a memory record with no cwd or origin",
+        "an ordinary transcript line"])
+    assert {r["agent"] for r in sent} <= {"docs", "claude-code"}
+    reasons = dict(state.db.execute(
+        "SELECT reason, count(*) FROM dropped GROUP BY reason").fetchall())
+    assert reasons == {"invalid:not_transcript": 4, "invalid:role": 1,
+                       "invalid:separator": 1, "invalid:text": 1,
+                       "invalid:session_uid": 1, "invalid:encoding": 1}
+
+
+def test_the_ssh_batch_is_unchanged_by_the_http_rules(tmp_path):
+    state = ship.State.open(writable=True)
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    batches = ship.Batches(state, outbox, False)
+    for i, rec in enumerate(_MIX[:6]):
+        batches.add(timestamp=f"2026-01-01T00:00:{i:02d}Z", **rec)
+    batches.flush()
+    sent = [json.loads(line) for f in outbox.glob("*.jsonl")
+            for line in f.read_text().splitlines()]
+    assert [r["agent"] for r in sent] == ["fact", "note", "job", "jobs", "docs",
+                                          "claude-code"]
+    assert sent[4]["cwd"] is None and sent[5]["origin"] is None
+
+
+def test_a_waiting_http_batch_loses_lines_the_hub_would_refuse(
+        transcripts, http_hub, tmp_path, monkeypatch):
+    """A batch queued before these checks (here: edited by hand) is cleaned
+    before it is sent, so one bad line never refuses the rest, even when the
+    policy allows every agent."""
+    monkeypatch.setenv("AGENT_HISTORY_SHIP_POLICY", str(_policy(
+        tmp_path, agents=["*"], projects=["*"], name="star.json")))
+    _three(transcripts)
+    http_hub.mode = "locked"
+    ship.run()
+    (waiting,) = config.outbox_dir("hub").glob("*.jsonl")
+    rows = [json.loads(line) for line in waiting.read_text().splitlines()]
+    rows[1]["agent"] = "fact"
+    waiting.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    http_hub.mode = "ok"
+    assert ship.run() == 0
+    assert len(http_hub.records()) == 2
+    assert all(r["agent"] != "fact" for r in http_hub.records())
+    assert _db().execute("SELECT reason FROM dropped").fetchall() == [
+        ("invalid:not_transcript",)]
