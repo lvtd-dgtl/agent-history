@@ -518,7 +518,8 @@ def _write_batch(directory: Path, line: str, record_id: str) -> Path:
     final = directory / name
     part = directory / f".{name}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8",
+                   newline="\n") as fh:
         fh.write(line + "\n")
         fh.flush()
         os.fsync(fh.fileno())

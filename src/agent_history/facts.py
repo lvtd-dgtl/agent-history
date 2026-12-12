@@ -480,7 +480,8 @@ def write_file(directory: Path, fact: dict) -> Path:
     name = f"{stamp}-{fact['fact_id']}.jsonl"
     final, part = directory / name, directory / f".{name}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8",
+                   newline="\n") as fh:
         fh.write(json.dumps(fact, ensure_ascii=False) + "\n")
         fh.flush()
         os.fsync(fh.fileno())

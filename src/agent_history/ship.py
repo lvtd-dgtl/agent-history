@@ -529,7 +529,8 @@ def _write_batch(outbox: Path, name: str, lines: list[str]) -> Path:
     final = outbox / name
     part = outbox / f".{name}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8",
+                   newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")
         fh.flush()
         os.fsync(fh.fileno())

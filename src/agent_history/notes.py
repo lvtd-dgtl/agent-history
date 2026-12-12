@@ -366,7 +366,8 @@ def write_file(directory: Path, note: dict) -> Path:
     name = f"{stamp}-{note['note_id']}.jsonl"
     final, part = directory / name, directory / f".{name}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8",
+                   newline="\n") as fh:
         fh.write(json.dumps(note, ensure_ascii=False) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
@@ -1227,7 +1228,7 @@ def _scrub_archive(note_id: str, pattern: str) -> int:
             except ValueError:
                 lines.append(line.replace(pattern, SCRUB_MARKER))
         part = path.with_name(f".{path.name}.part")
-        part.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        part.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         os.replace(part, path)
         rewritten += 1
     return rewritten
@@ -1338,7 +1339,7 @@ def _move_records(db, plans: list) -> int:
                       file=sys.stderr)
                 continue
             fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
                 for cid, corigin, sid, ts, text, cmachine in chunks:
                     fh.write(json.dumps({"id": cid, "origin": corigin, "session_id": sid,
                                          "timestamp": ts, "machine": cmachine,
