@@ -98,3 +98,89 @@ class FakeHub:
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+class FakeReadHub:
+    """A fake `shull serve` for the read routes, CONTRACT.md "M1 Hub":
+    POST /v1/search ``{"query","k","machine"?,"agent"?,"project"?}`` and
+    POST /v1/show ``{"session_id"}`` or ``{"session_uid"}``, with a read
+    token, an exact Host and no Origin. ``mode`` switches it to answer
+    locked (503 vault_locked), refused (403 read_required) or stale (rows
+    wrapped as ``{"rows", "index_stale"}``)."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.search_rows: list[dict] = []
+        self.sessions: dict[str, list[dict]] = {}
+        self.requests: list[dict] = []
+        self.mode = "ok"
+        hub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, status, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                hub.requests.append({"path": self.path, "headers": dict(self.headers.items()),
+                                     "host_values": self.headers.get_all("Host"),
+                                     "body": body})
+                if self.path not in ("/v1/search", "/v1/show"):
+                    return self._send(404, {"error": "unknown"})
+                if self.headers.get("Origin") is not None:
+                    return self._send(403, {"error": "refused"})
+                if hub.host_values_ok(self.headers.get_all("Host")) is False:
+                    return self._send(403, {"error": "refused"})
+                if hub.mode == "locked":
+                    return self._send(503, {"error": "vault_locked"})
+                if self.headers.get("Authorization") != f"Bearer {hub.token}" \
+                        or hub.mode == "refused":
+                    return self._send(403, {"error": "read_required"})
+                try:
+                    data = json.loads(body)
+                except ValueError:
+                    return self._send(400, {"error": "invalid_request"})
+                if self.path == "/v1/show":
+                    if set(data) not in ({"session_id"}, {"session_uid"}):
+                        return self._send(400, {"error": "invalid_request"})
+                    rows = hub.sessions.get(next(iter(data.values())), [])
+                else:
+                    k = data.get("k", 8)
+                    if not isinstance(data.get("query"), str) or type(k) is not int \
+                            or not 1 <= k <= 20 or set(data) - {"query", "k", "machine",
+                                                                "agent", "project"}:
+                        return self._send(400, {"error": "invalid_request"})
+                    rows = [r for r in hub.search_rows
+                            if all(data.get(f) is None or (
+                                data[f] in (r.get("cwd") or "") if f == "project"
+                                else r.get(f) == data[f])
+                                for f in ("machine", "agent", "project"))][:k]
+                if hub.mode == "stale":
+                    return self._send(200, {"rows": rows, "index_stale": True})
+                return self._send(200, rows)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.host_header = f"127.0.0.1:{self.port}"
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def host_values_ok(self, values) -> bool:
+        return values == [self.host_header]
+
+    def bodies(self, path: str) -> list[dict]:
+        return [json.loads(r["body"]) for r in self.requests if r["path"] == path]
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()

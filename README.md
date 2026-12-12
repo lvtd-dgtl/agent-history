@@ -879,6 +879,29 @@ another machine said word for word.
   prints one warning line to stderr and still returns the local results.
 - `show` looks locally first, then asks the hub, so any hit can be opened.
 
+**Searching an http hub.** With SessionHull's local manager (`shull serve`),
+set `AGENT_HISTORY_HUB_URL` (as for `ship`) and
+`AGENT_HISTORY_HUB_READ_TOKEN_FILE`, the path of the machine's **read** token
+(`0600`; the ingest token in `AGENT_HISTORY_HUB_TOKEN_FILE` is refused on read
+routes). `search` then sends `POST /v1/search` and `show` sends
+`POST /v1/show`, with the same loopback/https, exact-`Host` and token-file
+rules as `ship`; the query and session id travel only in the JSON body.
+
+- When both an http read hub and `AGENT_HISTORY_REMOTE` are set, **http wins**
+  for `search` and `show` (`doctor`'s `search hub:` line says which). Without a
+  read token file, reading stays on ssh as before; shipping is unaffected.
+- Merging, `@machine` labels, `--local` / `--hub`, and the one-line warning
+  with local results when the hub is offline, locked (`503 vault_locked`) or
+  refuses the token (`401`/`403`) work as over ssh. `--hub` with the hub down
+  is an error.
+- The hub filters by `--machine`, `--agent` and `--cwd` (sent as `project`).
+  `--exclude-machine`, `--exclude-agent`, `--role`, `--subagents`,
+  `--min-chars`, the time window, `--recency`, `--per-session` and
+  `--sort newest` are applied here to the rows it returns, after asking for
+  its maximum (20); with a time window, hub facts are left out. `--mode` is
+  not applied to hub rows (the hub always searches hybrid) and `--tenant` is
+  refused (an http hub serves one index); both are reported on stderr.
+
 **Tenancy.** A hub can hold several people's or clients' history, and one
 tenant must never be able to read another's. Separation is structural: **one
 index file per tenant**, not a tenant column. The layout is
@@ -1515,10 +1538,11 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_HUB_URL` | – | http destination `hub` for `ship`: `http://127.0.0.1:<port>` (loopback only) or `https://…` |
 | `AGENT_HISTORY_HUB_TOKEN_FILE` | – | Path of the bearer token for `AGENT_HISTORY_HUB_URL`; must be `0600` (required with it) |
 | `AGENT_HISTORY_HUB_HOST` | URL's `host:port` | Exact `Host` header for `AGENT_HISTORY_HUB_URL` |
+| `AGENT_HISTORY_HUB_READ_TOKEN_FILE` | – | Path of the **read** token (`0600`) for `AGENT_HISTORY_HUB_URL`; when set, `search` and `show` read that hub over http, ahead of `AGENT_HISTORY_REMOTE` |
 | `AGENT_HISTORY_HUB_URL_<NAME>` | – | More http destinations, named `<name>` (lower case, `_` as `-`), each with its own `..._TOKEN_FILE_<NAME>` and optional `..._HOST_<NAME>` |
 | `AGENT_HISTORY_SHIP_POLICY` | – | Ship policy file (agents and projects allowed to ship); `ship --policy` overrides it. Without one, http destinations ship nothing |
 | `AGENT_HISTORY_SHIP_TILDE_HOME` | off | `1` writes the home directory as `~` in `cwd`/`origin` for the rsync destination too (always on for http) |
-| `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results |
+| `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results (an http read hub wins when both are set) |
 | `AGENT_HISTORY_REMOTE_KEY` | – | ssh identity file for hub searches |
 | `AGENT_HISTORY_HUB` | – | `1` makes this install a hub: inbox only, redaction forced |
 | `AGENT_HISTORY_INBOX` | – | Directory of `<machine>/*.jsonl` batches (hub) |

@@ -31,6 +31,13 @@ they have no corresponding tags.
 - `ship --status` and `ship --to NAME`; `doctor` lists every destination
   with its waiting and held batches.
 - Redaction patterns for Boat API keys and age secret keys.
+- **Read an http hub.** With `AGENT_HISTORY_HUB_URL` and a read token in
+  `AGENT_HISTORY_HUB_READ_TOKEN_FILE`, `search` and `show` use
+  `POST /v1/search` and `POST /v1/show` through the local manager instead of
+  `AGENT_HISTORY_REMOTE` (http wins when both are set). Fusion, labels,
+  `--local` / `--hub` and the local fallback on an offline, locked or
+  refusing hub are as over ssh. Options the hub does not take are applied to
+  its rows, except `--mode` and `--tenant`, which are reported.
 
 ### Changed
 - Batches are also capped at 1 MiB of encoded bytes (newlines included). A
