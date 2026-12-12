@@ -31,6 +31,10 @@ Environment=AGENT_HISTORY_TENANTS=/home/ahub/tenants
 # The inbox ROOT: a token's records go to <root>/<tenant>/<machine>/.
 Environment=AGENT_HISTORY_INBOX=/home/ahub/inbox
 Environment=AGENT_HISTORY_MCP_TOKENS=/home/ahub/mcp-tokens.json
+# Hub mode: a token file that turns invalid or too permissive stops every
+# token at once instead of keeping the last good set (redaction is forced too,
+# which MCP writes already do).
+Environment=AGENT_HISTORY_HUB=1
 Environment=OLLAMA_URL=http://127.0.0.1:11434
 # Loopback only. The router on this host connects to http://127.0.0.1:8765/mcp;
 # nothing else should, and no port is opened to the network.

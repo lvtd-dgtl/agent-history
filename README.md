@@ -1143,12 +1143,18 @@ ever creates new files (`O_EXCL`, renamed into place). Undoing a record is an
 operator's job (`purge` on the hub).
 
 **Tokens.** Every request carries `Authorization: Bearer <token>`. A token has
-a scope (`read`: recall and show; `write`: record) and names exactly **one
+a scope (`read`: recall, show and fact_get; `write`: record, note and fact;
+`ingest`: batch upload only, refused by MCP with `403`) and names exactly **one
 tenant** index; the tenant never comes from the request. Prefer one scope per
 token. Only SHA-256 hashes are stored, in `$AGENT_HISTORY_HOME/mcp-tokens.json`
 (or `AGENT_HISTORY_MCP_TOKENS`), which must be `0600` and owned by the server's
 user; comparison is constant-time, and adding or revoking a token takes effect
-without a restart. Tokens are never accepted in argv and never logged.
+without a restart (the file is re-read when it is replaced, rewritten,
+chmodded or removed, even if its size and mtime stay the same). On a hub
+(`AGENT_HISTORY_HUB=1`) a token file that turns unreadable, malformed,
+group/world-accessible or foreign-owned stops **every** token at once,
+environment tokens included, until a valid file is back; elsewhere the last
+good set stays in force. Tokens are never accepted in argv and never logged.
 
 ```console
 $ agent-history mcp token add router-read  --scope read  --tenant kim
@@ -1178,10 +1184,20 @@ characters), with `AGENT_HISTORY_MCP_TENANT` and `AGENT_HISTORY_MCP_MACHINE`.
 (one request, one answer, nothing to keep alive), on **127.0.0.1:8765** by
 default. A non-loopback `--host` is refused unless you pass
 `--allow-non-loopback`, which belongs only behind an authenticating
-TLS-terminating proxy. Requests without a valid token get `401` before they
+TLS-terminating proxy. Behind a proxy that forwards its public name as the
+Host header, set `--expected-host hub.example.com` (or
+`AGENT_HISTORY_MCP_EXPECTED_HOST`): a request must then carry exactly that one
+Host and no `Origin` header at all (an empty one included), and is handed to
+the MCP SDK with a loopback Host so it initialises without `421`; any other
+Host gets `421`, a missing or duplicate Host `400`, any Origin `403`, all
+before the token is checked. The match includes the port exactly: proxies such
+as Caddy pass the client's Host through, usually without `:443`, so set the bare
+name unless clients really send a port. Unset, the SDK's own loopback-only check
+applies as before. Requests without a valid token get `401` before they
 reach MCP; `GET /healthz` answers `ok` and nothing else. The tool list a
-client sees is filtered to its token's scope, and every call is checked
-again. Calls are rate-limited per token (60 reads and 20 writes a minute).
+client sees, and the `initialize` instructions, are filtered to its token's
+scope (a read-only token is told nothing about write tools), and every call is
+checked again. Calls are rate-limited per token (60 reads and 20 writes a minute).
 Results never include a hit's origin (the file path on the machine that
 shipped it); `project` is the session's working directory, as `search` shows.
 
@@ -1601,6 +1617,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_MCP_READ_TOKEN` / `_WRITE_TOKEN` | – | Single-tenant alternative to the token file (32+ characters) |
 | `AGENT_HISTORY_MCP_TENANT` / `_MACHINE` | – | Tenant and record provenance for the environment tokens |
 | `AGENT_HISTORY_MCP_TOKEN` | – | The caller's token for `agent-history mcp --stdio` |
+| `AGENT_HISTORY_MCP_EXPECTED_HOST` | – (off) | The one Host header `agent-history mcp` accepts behind a proxy; any Origin is refused (`--expected-host`) |
 
 Switching `AGENT_HISTORY_MODEL` calls for **`agent-history reembed`** —
 vectors from different models are not comparable, and the tool detects the
