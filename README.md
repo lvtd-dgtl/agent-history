@@ -32,7 +32,7 @@ that knows where that agent keeps its transcripts and how to read them:
 | source | reads | format |
 |---|---|---|
 | **Claude Code** | every `~/.claude*/projects/**` profile (and `$CLAUDE_CONFIG_DIR`) + project memory `*.md`, including the WSL Windows side | JSONL |
-| **OpenAI Codex CLI** | `~/.codex/sessions/**` rollouts, including the WSL Windows side | JSONL |
+| **OpenAI Codex CLI** | every `~/.codex*/sessions/**` home (and `$CODEX_HOME`) rollouts, including the WSL Windows side | JSONL |
 | **OpenCode** | `~/.local/share/opencode/opencode.db` | SQLite |
 | **Hermes** | `~/.hermes*/state.db`, one per profile | SQLite |
 | **OpenClaw** | `~/.openclaw/agents/*/sessions/` + workspace markdown | JSONL |
@@ -1222,6 +1222,15 @@ a tag such as `claude-code[claude-org]/user` in text output for any profile
 other than the default. The profile is read from the stored file path, so
 chunks indexed before this change carry it too.
 
+**Every Codex account is scanned the same way.** A second ChatGPT/Codex
+account run with `CODEX_HOME=~/.codex-boat` keeps its own `sessions/` tree;
+the Codex adapter reads `~/.codex/sessions`, every `~/.codex-<name>/sessions`,
+and `$CODEX_HOME/sessions` when it points elsewhere, here and in the WSL
+Windows profile. Hits carry `profile` `codex`, `codex-boat`, ..., and text
+output tags them `codex[codex-boat]/user`. A home whose `sessions/` is a
+symlink into `~/.codex/sessions` (T3 Code's "shadow home") is read once, as
+`~/.codex`: its sessions share that directory, so they are labelled `codex`.
+
 ## What it costs
 
 Measured on the corpus above — 276 transcript files, 293 MB, 12,819 chunks:
@@ -1395,7 +1404,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint |
 | `AGENT_HISTORY_ALLOW_REMOTE` | – | Set to `1` to permit a non-loopback `OLLAMA_URL` |
 | `AGENT_HISTORY_PROJECTS` | every `~/.claude*/projects` + `$CLAUDE_CONFIG_DIR/projects` | Claude Code transcript root; when set, replaces profile discovery on this side (the WSL Windows side is still scanned) |
-| `AGENT_HISTORY_CODEX` | `~/.codex/sessions` | Codex rollout root |
+| `AGENT_HISTORY_CODEX` | every `~/.codex*/sessions` + `$CODEX_HOME/sessions` | Codex rollout roots, os.pathsep-separated; when set, replaces all Codex discovery, including the WSL Windows side |
 | `AGENT_HISTORY_OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | OpenCode database |
 | `AGENT_HISTORY_HERMES_DIRS` | `~/.hermes*` | Hermes profile homes, os.pathsep-separated |
 | `AGENT_HISTORY_OPENCLAW_DIRS` | `~/.openclaw` | OpenClaw state roots, os.pathsep-separated |
@@ -1464,7 +1473,7 @@ Install and sync with the PowerShell equivalents:
 
 When running inside WSL, transcripts written by Claude Code or Codex on the
 Windows host are picked up automatically, so one index covers both sides
-(for Claude Code, every `.claude*/projects` profile in that Windows account). WSL
+(every `.claude*/projects` and `.codex*/sessions` profile in that Windows account). WSL
 cannot tell which Windows account is yours, so a profile is selected only
 when exactly one under `/mnt/c/Users` has that agent's transcripts; if
 several do, none is chosen and you are told to name one via

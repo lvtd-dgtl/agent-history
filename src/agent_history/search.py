@@ -32,8 +32,7 @@ from collections import Counter
 
 import time
 
-from . import config, embed, facts, remote, store, supersede, timeaxis
-from .adapters.claude_code import AGENT as CLAUDE_AGENT, profile_of
+from . import config, embed, facts, profiles, remote, store, supersede, timeaxis
 
 PREVIEW_CHARS = 600
 JSON_PREVIEW_CHARS = 500
@@ -433,11 +432,13 @@ def _hub_results(query: str, *, agent: str | None, k: int, sort: str,
 
 
 def _with_profile(result: dict) -> dict:
-    """Fill in the Claude profile for a hub hit. Hubs that predate profile
-    tracking do not send it, but the shipped origin is the original path, so
-    it can be read here the same way as for a local chunk."""
-    if result.get("profile") is None and result.get("agent") == CLAUDE_AGENT:
-        result["profile"] = profile_of(result.get("file") or "")
+    """Fill in the Claude Code or Codex profile for a hub hit. Hubs that
+    predate profile tracking (or Codex profiles) do not send it, but the
+    shipped origin is the original path, so it can be read here the same way
+    as for a local chunk."""
+    if result.get("profile") is None:
+        result["profile"] = profiles.profile_of(result.get("agent"),
+                                                result.get("file"))
     return result
 
 
@@ -489,9 +490,9 @@ def _as_dict(row: tuple) -> dict:
         "sidechain": bool(sidechain),
         "distance": distance,
         "score": score,
-        # Which Claude Code config profile (account) the chunk came from;
+        # Which Claude Code or Codex profile (account) the chunk came from;
         # derived from the stored path, so no schema change is involved.
-        "profile": profile_of(origin or "") if agent == CLAUDE_AGENT else None,
+        "profile": profiles.profile_of(agent, origin),
     }
 
 
@@ -529,9 +530,9 @@ def _print_row(position: int, result: dict, full: bool,
         where = f"  @{result['machine']}"
     if label_tenant and result.get("tenant"):
         where += f"  [{result['tenant']}]"
-    # Tag only non-default Claude profiles, so ~/.claude output reads as before.
-    profile = result.get("profile")
-    tag = f"[{profile}]" if profile and profile != "claude" else ""
+    # Tag only non-default profiles, so ~/.claude and ~/.codex output reads
+    # as before.
+    tag = profiles.tag(result.get("profile"))
     if result.get("role") == facts.ROLE:
         since = timeaxis.local(result.get("timestamp"), 10)
         print(f"#{position}  fact  since {since}  "

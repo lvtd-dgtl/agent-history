@@ -102,7 +102,9 @@ def test_symlinked_profile_is_collapsed(home):
     _session(real / "projects", "b", "a session reachable through two paths", "org-1")
     (home / ".claude-alias").symlink_to(real, target_is_directory=True)
 
-    assert len(config.claude_profile_dirs()) == 1
+    # The real directory is kept even though the alias sorts first, so the
+    # profile read from the stored origin is "claude-org", not "claude-alias".
+    assert config.claude_profile_dirs() == [real / "projects"]
     assert len(list(ClaudeCodeAdapter().records())) == 1
 
 
@@ -150,6 +152,9 @@ def test_windows_profile_with_only_a_second_account_is_found(home, isolated_env,
     ("/home/u/.claude-org/projects/-home-u/abc/subagents/agent-1.jsonl", "claude-org"),
     ("/home/u/projects/.claude-org/projects/-home-u-projects/abc.jsonl", "claude-org"),
     ("/mnt/c/Users/me/.claude-org/projects/C--Users-me/abc.jsonl", "claude-org"),
+    # Shipped from a Windows machine and read on a Linux hub.
+    ("C:\\Users\\me\\.claude-org\\projects\\C--Users-me\\abc.jsonl", "claude-org"),
+    ("C:\\Users\\me\\.claude\\projects\\C--Users-me\\abc.jsonl", "claude"),
     ("/home/u/.claude-client-x/projects/-w/abc.jsonl", "claude-client-x"),
     ("/srv/work-account/projects/-w/abc.jsonl", None),
     ("/tmp/pytest-of-u/test_x0/projects/proj/abc.jsonl", None),

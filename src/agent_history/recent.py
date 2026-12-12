@@ -13,8 +13,7 @@ from __future__ import annotations
 import datetime
 import json
 
-from . import config, search, store
-from .adapters.claude_code import AGENT as CLAUDE_AGENT, profile_of
+from . import config, profiles, search, store
 
 PROMPT_CHARS = 100
 
@@ -40,8 +39,7 @@ def recent(*, limit: int = 20, cwd: str | None = None,
             "machine": machine,
             "session_id": session_id,
             "cwd": session_cwd,
-            "profile": (profile_of(origin or "")
-                        if agent_name == CLAUDE_AGENT else None),
+            "profile": profiles.profile_of(agent_name, origin),
             "first_prompt": prompts.get(session_id),
         }
         for agent_name, session_id, session_cwd, timestamp, machine, origin
@@ -72,12 +70,11 @@ def run(*, limit: int = 20, cwd: str | None = None, agent: str | None = None,
 
 
 def _surface(row: dict) -> str:
-    """agent, tagged with a non-default Claude Code profile the way search
-    tags it (``claude-code[claude-org]``), plus @machine for chunks from
-    another machine (a hub index); this machine's own name is left out."""
-    name = row["agent"]
-    if row.get("profile") and row["profile"] != "claude":
-        name = f"{name}[{row['profile']}]"
+    """agent, tagged with a non-default Claude Code or Codex profile the way
+    search tags it (``claude-code[claude-org]``, ``codex[codex-boat]``), plus
+    @machine for chunks from another machine (a hub index); this machine's own
+    name is left out."""
+    name = row["agent"] + profiles.tag(row.get("profile"))
     if row["machine"] and row["machine"] != config.machine_id():
         return f"{name}@{row['machine']}"
     return name

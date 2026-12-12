@@ -315,8 +315,8 @@ def recall(identity: Identity | None, query: str, *, k: int = DEFAULT_K,
             "timestamp": row.get("timestamp") or "",
             "agent": row.get("agent") or "",
             "machine": row.get("machine") or "",
-            # Which Claude Code config profile (account), e.g. "claude-org";
-            # a name read from the origin, never the path itself.
+            # Which Claude Code or Codex profile (account), e.g. "claude-org"
+            # or "codex-boat"; a name read from the origin, never the path.
             "profile": row.get("profile") or "",
             "project": row.get("cwd") or "",
             "session": _session_of(row),
