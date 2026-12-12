@@ -61,3 +61,14 @@ def test_index_search_show_and_recent_close_their_connections(hub, fake_embed,  
     assert show.rows_for(hits[0]["session_id"]) and not _still_open(opened), "rows_for"
     opened.clear()
     assert recent.recent() and not _still_open(opened), "recent"
+
+
+def test_a_refused_open_closes_its_connection(hub, fake_embed, opened,  # noqa: F811
+                                              monkeypatch):
+    drop(hub, "laptop", "b1.jsonl", line("the batch about the gateway, long enough"))
+    assert index.run() == 0
+    opened.clear()
+    monkeypatch.setenv("AGENT_HISTORY_MODEL", "a-different-model")
+    with pytest.raises(store.StoreError):
+        store.open_for_read()
+    assert opened and not _still_open(opened), "open_for_read refused"

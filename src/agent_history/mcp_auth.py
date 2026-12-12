@@ -314,7 +314,7 @@ def _write_file(path: Path, tokens: list[dict]) -> None:
             path.parent.chmod(0o700)
     tmp =path.with_name(f".{path.name}.{os.getpid()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(tmp, flags, 0o600), "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(tmp, flags, 0o600), "w", encoding="utf-8", newline="\n") as fh:
         json.dump({"tokens": tokens}, fh, indent=2)
         fh.write("\n")
     os.replace(tmp, path)

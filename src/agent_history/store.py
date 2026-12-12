@@ -299,15 +299,19 @@ def open_for_read(check_model: bool = True) -> sqlite3.Connection:
             f"no index at {path}. Run: agent-history index"
         )
     db = _raw_connect(path)
-    _migrate_for_reader(db)
-    stored_model = _get_meta(db, "model")
-    wanted = config.model()
-    if check_model and stored_model and stored_model != wanted:
-        raise StoreError(
-            f"index was built with model '{stored_model}' but '{wanted}' is "
-            f"configured; a query embedded with a different model cannot match.\n"
-            f"Run `agent-history reindex`, or set AGENT_HISTORY_MODEL={stored_model}."
-        )
+    try:
+        _migrate_for_reader(db)
+        stored_model = _get_meta(db, "model")
+        wanted = config.model()
+        if check_model and stored_model and stored_model != wanted:
+            raise StoreError(
+                f"index was built with model '{stored_model}' but '{wanted}' is "
+                f"configured; a query embedded with a different model cannot match.\n"
+                f"Run `agent-history reindex`, or set AGENT_HISTORY_MODEL={stored_model}."
+            )
+    except BaseException:
+        db.close()   # a refused open leaves no handle behind (Windows, mcp serve)
+        raise
     return db
 
 
@@ -321,7 +325,11 @@ def open_for_maintenance() -> sqlite3.Connection:
     if not path.exists():
         raise StoreError(f"no index at {path}. Run: agent-history index")
     db = _raw_connect(path)
-    _migrate_for_reader(db)
+    try:
+        _migrate_for_reader(db)
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
