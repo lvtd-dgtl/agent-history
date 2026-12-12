@@ -353,3 +353,88 @@ def test_a_waiting_http_batch_loses_lines_the_hub_would_refuse(
     assert all(r["agent"] != "fact" for r in http_hub.records())
     assert _db().execute("SELECT reason FROM dropped").fetchall() == [
         ("invalid:not_transcript",)]
+
+
+# ------------------------------------- second review: line separators in text
+
+SEPARATORS = ("\u2028", "\u2029", "\u0085")
+
+
+def _separated(transcripts):
+    transcripts("proj", "s", [
+        msg("user", f"line one{sep}line two, still one record worth shipping",
+            timestamp=f"2026-01-01T00:00:0{i}Z")
+        for i, sep in enumerate(SEPARATORS)])
+
+
+def _texts(hub):
+    return " ".join(r["text"] for r in hub.records())
+
+
+def test_batch_lines_split_like_the_hub():
+    assert ship.batch_lines("") == []
+    assert ship.batch_lines('{"a":1}\n') == ['{"a":1}']
+    assert ship.batch_lines('{"a":"x\u2028y"}\n{"b":2}') == ['{"a":"x\u2028y"}', '{"b":2}']
+
+
+def test_a_record_with_a_line_separator_survives_the_policy_recheck(
+        transcripts, http_hub):
+    _separated(transcripts)
+    http_hub.mode = "locked"
+    ship.run()
+    (queued,) = config.outbox_dir("hub").glob("*.jsonl")
+    raw = queued.read_text(encoding="utf-8")
+    assert all(sep in raw for sep in SEPARATORS), "written raw, not escaped"
+    http_hub.mode = "ok"
+    assert ship.run() == 0
+    assert all(sep in _texts(http_hub) for sep in SEPARATORS)
+    db = _db()
+    assert db.execute("SELECT count(*) FROM shipped").fetchone()[0] == 3
+    assert db.execute("SELECT count(*) FROM queued").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM dropped").fetchone()[0] == 0
+    n = len(http_hub.requests)
+    assert ship.run() == 0 and len(http_hub.requests) == n, "nothing collected again"
+
+
+def test_a_413_split_never_cuts_a_record_at_a_line_separator(
+        transcripts, http_hub, monkeypatch):
+    _separated(transcripts)
+    http_hub.mode = "locked"
+    ship.run()
+    (queued,) = config.outbox_dir("hub").glob("*.jsonl")
+    longest = max(len(line.encode()) for line in ship.batch_lines(
+        queued.read_text(encoding="utf-8")))
+    monkeypatch.setattr(fakehub, "MAX", longest + 2)   # one line fits, two do not
+    http_hub.mode = "ok"
+    for _ in range(4):
+        ship.run()
+    assert all(sep in _texts(http_hub) for sep in SEPARATORS)
+    db = _db()
+    assert db.execute("SELECT count(*) FROM shipped").fetchone()[0] == 3
+    assert db.execute("SELECT count(*) FROM dropped").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM held").fetchone()[0] == 0
+
+
+def test_a_record_refused_as_invalid_is_not_judged_again(tmp_path):
+    state = ship.State.open(writable=True, dest="hub")
+    state.drop("h-invalid", "invalid:agent")
+    state.drop("h-policy", "policy:project")
+    assert state.known("h-invalid")
+    assert not state.known("h-policy"), "a policy drop is collected again later"
+
+
+def test_paths_compare_in_nfc_and_keep_network_shares_apart(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/bob")
+    p = policy.load(_policy(tmp_path, projects=["~/Caf\u00e9", "\\\\server\\share"]))
+    assert p.denies("claude-code", "/home/bob/Cafe\u0301/x", "") is None   # NFD on disk
+    assert p.denies("claude-code", "\\\\server\\share\\proj", "") is None
+    assert p.denies("claude-code", "/server/share/proj", "") == "project"
+    posix = policy.load(_policy(tmp_path, projects=["/server/share"], name="p.json"))
+    assert posix.denies("claude-code", "\\\\server\\share\\proj", "") == "project"
+
+
+def test_a_tilde_entry_matches_a_windows_home_in_any_case():
+    homes = (policy._clean("C:\\Users\\Bob"),)
+    entry = policy.normalise("~/Repos/App", homes)
+    assert policy.normalise("C:\\Users\\Bob\\Repos\\App\\src", homes).startswith(entry)
+    assert entry == "~/repos/app"

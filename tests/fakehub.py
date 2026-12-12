@@ -111,7 +111,7 @@ class FakeHub:
                 if self.headers.get("Idempotency-Key") != sha:
                     return self._send(400, {"error": "bad_idempotency_key"})
                 try:
-                    lines = body.decode("utf-8").splitlines()
+                    lines = body.decode("utf-8").removesuffix("\n").split("\n")
                 except UnicodeError:
                     lines = None
                 if lines is None or not all(accepts(line, hub.machine) for line in lines):
@@ -143,7 +143,7 @@ class FakeHub:
     def records(self) -> list[dict]:
         out = []
         for body in self.stored.values():
-            out += [json.loads(line) for line in body.decode("utf-8").splitlines()]
+            out += [json.loads(line) for line in body.decode("utf-8").removesuffix("\n").split("\n")]
         return out
 
     def close(self) -> None:
