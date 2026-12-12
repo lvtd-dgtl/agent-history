@@ -15,8 +15,13 @@ import sqlite3
 
 import pytest
 
-from agent_history import index, recent, search, show
+from agent_history import index, recent, search, show, store
 from test_hub_backup import drop, hub, line  # noqa: F401
+
+pytestmark = pytest.mark.skipif(
+    not store.extensions_supported(),
+    reason="this Python cannot load SQLite extensions, so no index can be opened",
+)
 
 
 @pytest.fixture
