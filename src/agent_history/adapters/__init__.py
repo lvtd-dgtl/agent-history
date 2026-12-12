@@ -26,13 +26,18 @@ def _clean(pattern: re.Pattern, value: object) -> str | None:
     return value if isinstance(value, str) and pattern.fullmatch(value) else None
 
 
+# C:\..., C:/..., or \\server\share\...
+_WINDOWS_ORIGIN = re.compile(r"[A-Za-z]:[\\/]|\\\\")
+
+
 def origin_parts(origin: str) -> tuple[str, ...]:
     """The path segments of a stored origin, whatever OS wrote it.
 
     A hub on Linux holds origins shipped from Windows (C:\\Users\\me\\...),
-    which PurePath there would read as one segment. A backslash means a
-    Windows spelling; anything else is read as POSIX."""
-    if "\\" in origin:
+    which PurePath there would read as one segment. Only a drive-letter or
+    UNC spelling is read as Windows: on POSIX a backslash is a legal filename
+    character (~/.claude-team\\west), so anything else is read as POSIX."""
+    if _WINDOWS_ORIGIN.match(origin):
         return PureWindowsPath(origin).parts
     return PurePosixPath(origin).parts
 

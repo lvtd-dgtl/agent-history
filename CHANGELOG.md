@@ -11,6 +11,13 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+## [0.21.1] — 2026-12-11
+
+### Fixed
+- A POSIX origin with a literal backslash in a directory name
+  (`~/.claude-team\\west`) keeps its profile label: only drive-letter and UNC
+  origins are read as Windows paths.
+
 ## [0.21.0] — 2026-12-11
 
 ### Added
