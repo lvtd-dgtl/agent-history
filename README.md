@@ -1030,8 +1030,10 @@ Host header, set `--expected-host hub.example.com` (or
 Host and no `Origin` header at all (an empty one included), and is handed to
 the MCP SDK with a loopback Host so it initialises without `421`; any other
 Host gets `421`, a missing or duplicate Host `400`, any Origin `403`, all
-before the token is checked. Unset, the SDK's own loopback-only check applies
-as before. Requests without a valid token get `401` before they
+before the token is checked. The match includes the port exactly: proxies such
+as Caddy pass the client's Host through, usually without `:443`, so set the bare
+name unless clients really send a port. Unset, the SDK's own loopback-only check
+applies as before. Requests without a valid token get `401` before they
 reach MCP; `GET /healthz` answers `ok` and nothing else. The tool list a
 client sees, and the `initialize` instructions, are filtered to its token's
 scope (a read-only token is told nothing about write tools), and every call is

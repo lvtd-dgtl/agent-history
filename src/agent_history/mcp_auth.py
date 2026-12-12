@@ -233,18 +233,19 @@ class TokenStore:
             return self._FAILED  # never equal to a good stamp: try again
 
     def reload(self, strict: bool = False) -> None:
-        try:
-            file_entries, stamp = self._file_entries()
-            entries = file_entries + self._env_entries()
-        except TokenConfigError:
-            if strict:
-                raise
-            if self.fail_closed:
-                with self._lock:
+        # Read and swap under one lock, so two concurrent reloads cannot
+        # finish out of order and put back an older set with its older stamp.
+        with self._lock:
+            try:
+                file_entries, stamp = self._file_entries()
+                entries = file_entries + self._env_entries()
+            except TokenConfigError:
+                if strict:
+                    raise
+                if self.fail_closed:
                     self._entries = []
                     self._stamp = self._FAILED  # re-checked on every call
-            return  # elsewhere: keep the last good set
-        with self._lock:
+                return  # elsewhere: keep the last good set
             self._entries = entries
             self._stamp = stamp
 

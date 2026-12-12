@@ -18,6 +18,9 @@ they have no corresponding tags.
   `initialize` works without `421`. Off by default.
 - An `ingest` token scope, distinct from `read` and `write`. It opens no MCP
   tool: the HTTP front door answers `403` and stdio refuses it.
+  **Upgrade the hub's MCP server before adding an `ingest` token**: an older
+  server reads `ingest` as an invalid scope, ignores the new file, and refuses
+  to start on its next restart.
 
 ### Changed
 - `initialize` instructions follow the caller's scope: a read-only token is

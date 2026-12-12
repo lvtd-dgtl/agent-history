@@ -824,6 +824,10 @@ class HostGuard:
         self.loopback = loopback.encode("latin-1")
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            # No websocket route exists behind this guard; refuse rather
+            # than pass an unchecked Host through if one is ever added.
+            return await send({"type": "websocket.close", "code": 1008})
         if scope["type"] != "http" or scope.get("path") == "/healthz":
             return await self.app(scope, receive, send)
         headers = scope.get("headers", [])

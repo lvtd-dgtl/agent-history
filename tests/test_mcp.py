@@ -855,3 +855,26 @@ def test_expected_host_setting(monkeypatch):
 def test_serve_refuses_a_bad_expected_host(hub, capsys):
     assert mcp_server.serve(expected_host="https://x.test") == 1
     assert "bare host" in capsys.readouterr().err
+
+
+def test_expected_host_refuses_websockets():
+    import asyncio
+
+    sent = []
+    reached = []
+
+    async def inner(scope, receive, send):
+        reached.append(scope)
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    guard = mcp_server.HostGuard(inner, PUBLIC, loopback="127.0.0.1:8765")
+    scope = {"type": "websocket", "path": "/mcp",
+             "headers": [(b"host", PUBLIC.encode())]}
+    asyncio.run(guard(scope, receive, send))
+    assert reached == []
+    assert sent == [{"type": "websocket.close", "code": 1008}]
