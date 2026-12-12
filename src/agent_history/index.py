@@ -264,7 +264,7 @@ def _run() -> int:
             return 1
         print("No agent transcripts found on this machine.", file=sys.stderr)
         print("Checked: every ~/.claude*/projects profile (and "
-              "$CLAUDE_CONFIG_DIR/projects), ~/.codex/sessions, "
+              "$CLAUDE_CONFIG_DIR/projects), every ~/.codex*/sessions, "
               "~/.local/share/opencode, ~/.hermes*/state.db "
               "(override with $AGENT_HISTORY_PROJECTS and friends)",
               file=sys.stderr)

@@ -11,6 +11,28 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-12-11
+
+### Added
+- **Every Codex account is indexed.** The Codex adapter now reads every
+  `~/.codex*/sessions` home (`~/.codex`, `~/.codex-boat`, ...) plus
+  `$CODEX_HOME/sessions` when it points elsewhere, on this side and in the
+  WSL Windows profile, the way Claude Code profiles already were. A Windows
+  profile that only has a second Codex account is now found too.
+  `AGENT_HISTORY_CODEX` still replaces discovery with the one root it names.
+- Search, `sessions` and the MCP tools say which Codex account a hit came
+  from: `profile` is `codex`, `codex-boat`, ... in `--json` output, and text
+  output tags non-default accounts as `codex[codex-boat]/user`. Like the
+  Claude profile it is read from the stored path, so no schema change or
+  reindex is needed.
+
+### Fixed
+- A profile directory reached two ways (a symlinked `sessions/`, as in T3
+  Code's Codex "shadow home", or a symlinked whole profile) is read once, and
+  the spelling kept is the real directory rather than the alias, so the
+  profile name read from it is the real one. This applies to Claude Code
+  profiles as well.
+
 ## [0.20.1] — 2026-11-26
 
 ### Fixed

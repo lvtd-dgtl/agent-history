@@ -1,7 +1,8 @@
 """Codex CLI adapter.
 
 Codex writes one JSONL rollout file per session under
-~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl. The first line
+~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl (or
+~/.codex-<name>/sessions/ for each other account). The first line
 is a `session_meta` entry carrying the session id and cwd; conversation text
 lives in `response_item` entries whose payload is a `message`.
 
@@ -12,7 +13,7 @@ indexed twice.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Iterator
 
 from .. import config
@@ -31,6 +32,26 @@ SKIP_PREFIXES = (
     "<app-context",
     "# AGENTS.md",
 )
+
+
+def profile_of(origin: str) -> str | None:
+    """The Codex home (account) a rollout origin came from.
+
+    "codex" for ~/.codex/sessions/..., "codex-boat" for
+    ~/.codex-boat/sessions/..., and so on for any .codex* directory. Read from
+    the stored path, so it needs no extra column and works for chunks indexed
+    before profiles were tracked. None for any other root, such as
+    $AGENT_HISTORY_CODEX or a $CODEX_HOME not named .codex*.
+    """
+    parts = PurePath(origin).parts
+    # The last "sessions" segment: Codex's own date folders never equal it.
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i] == "sessions":
+            parent = parts[i - 1]
+            if parent == ".codex" or parent.startswith(".codex-"):
+                return parent[1:]
+            return None
+    return None
 
 
 class CodexAdapter:

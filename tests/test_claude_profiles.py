@@ -102,7 +102,9 @@ def test_symlinked_profile_is_collapsed(home):
     _session(real / "projects", "b", "a session reachable through two paths", "org-1")
     (home / ".claude-alias").symlink_to(real, target_is_directory=True)
 
-    assert len(config.claude_profile_dirs()) == 1
+    # The real directory is kept even though the alias sorts first, so the
+    # profile read from the stored origin is "claude-org", not "claude-alias".
+    assert config.claude_profile_dirs() == [real / "projects"]
     assert len(list(ClaudeCodeAdapter().records())) == 1
 
 

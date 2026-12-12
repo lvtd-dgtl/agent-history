@@ -298,12 +298,47 @@ def claude_projects_dir() -> Path:
 CLAUDE_PROFILE_MARKER = ".claude*/projects"
 
 
-def _claude_profiles_in(home: Path) -> list[Path]:
-    """Every <home>/.claude*/projects directory, ~/.claude first."""
+def _profiles_in(home: Path, marker: str) -> list[Path]:
+    """Every directory under `home` matching a profile marker glob, sorted,
+    so the default profile (.claude, .codex) comes before .claude-<name>."""
     try:
-        return sorted(p for p in home.glob(CLAUDE_PROFILE_MARKER) if p.is_dir())
+        return sorted(p for p in home.glob(marker) if p.is_dir())
     except OSError:
         return []
+
+
+def _claude_profiles_in(home: Path) -> list[Path]:
+    """Every <home>/.claude*/projects directory, ~/.claude first."""
+    return _profiles_in(home, CLAUDE_PROFILE_MARKER)
+
+
+def _via_link(d: Path) -> bool:
+    """True when the profile root or its home (``sessions`` or ``.codex-x``)
+    is itself a symlink, i.e. this spelling is an alias of another one."""
+    try:
+        return d.is_symlink() or d.parent.is_symlink()
+    except OSError:
+        return False
+
+
+def _unique_dirs(dirs: list[Path]) -> list[Path]:
+    """The existing directories in `dirs`, one per resolved path, so a profile
+    reached through a symlink is read once. The spelling kept is the first
+    one that is not an alias, so the stored origin (and the profile name read
+    from it) is the real directory's: ~/.codex-boat, not ~/.codex-alias."""
+    chosen: dict[Path, Path] = {}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            key = d.resolve()
+        except OSError:
+            key = d
+        if key not in chosen:
+            chosen[key] = d
+        elif _via_link(chosen[key]) and not _via_link(d):
+            chosen[key] = d
+    return list(chosen.values())
 
 
 def claude_profile_dirs(_users_dir: Path | None = None) -> list[Path]:
@@ -329,20 +364,7 @@ def claude_profile_dirs(_users_dir: Path | None = None) -> list[Path]:
             dirs.append(Path(config_dir).expanduser() / "projects")
     for home in wsl_windows_homes(_users_dir, marker=CLAUDE_PROFILE_MARKER):
         dirs += _claude_profiles_in(home)
-
-    seen: set[Path] = set()
-    out: list[Path] = []
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        try:
-            key = d.resolve()
-        except OSError:
-            key = d
-        if key not in seen:
-            seen.add(key)
-            out.append(d)
-    return out
+    return _unique_dirs(dirs)
 
 
 def strict_path() -> Path:
@@ -491,17 +513,38 @@ def inject_cross_distance() -> float:
         return min(14.0, inject_max_distance())
 
 
-def codex_session_dirs() -> list[Path]:
-    """Codex CLI rollout roots: ~/.codex/sessions plus the WSL Windows side."""
+# Codex CLI homes: ~/.codex by default, ~/.codex-<name> for any other account
+# (CODEX_HOME=~/.codex-boat). Each keeps its own sessions/. T3 Code's "shadow
+# home" instead makes ~/.codex-<name>/sessions a symlink into ~/.codex/sessions,
+# which de-duplication by resolved path collapses to the one ~/.codex root.
+CODEX_PROFILE_MARKER = ".codex*/sessions"
+
+
+def codex_session_dirs(_users_dir: Path | None = None) -> list[Path]:
+    """Rollout roots for every Codex CLI home on this machine.
+
+    That is ~/.codex/sessions, ~/.codex-<name>/sessions for each other
+    account, $CODEX_HOME/sessions when it points elsewhere, and the same
+    .codex*/sessions set in the WSL Windows profile. Only existing
+    directories are returned, de-duplicated by resolved path.
+
+    $AGENT_HISTORY_CODEX replaces all of it with the one directory it names.
+
+    `_users_dir` is passed through to `wsl_windows_homes` for tests.
+    """
     explicit = _env("AGENT_HISTORY_CODEX")
     if explicit:
         return [Path(explicit).expanduser()]
-    dirs = [Path.home() / ".codex/sessions"]
+    dirs = _profiles_in(Path.home(), CODEX_PROFILE_MARKER)
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if codex_home:
+        dirs.append(Path(codex_home).expanduser() / "sessions")
     # Select the Windows profile by the Codex marker, not the Claude one — a
-    # profile that only ever ran Codex must still be discoverable.
-    dirs += [home / ".codex/sessions"
-             for home in wsl_windows_homes(marker=".codex/sessions")]
-    return dirs
+    # profile that only ever ran Codex (or only a second Codex account) must
+    # still be discoverable.
+    for home in wsl_windows_homes(_users_dir, marker=CODEX_PROFILE_MARKER):
+        dirs += _profiles_in(home, CODEX_PROFILE_MARKER)
+    return _unique_dirs(dirs)
 
 
 def opencode_db_paths() -> list[Path]:
