@@ -19,15 +19,25 @@ they have no corresponding tags.
   `Idempotency-Key` = sha256 of the body. A batch settles only on a `200`
   receipt whose sha256 matches (`duplicate` true or false); a lost reply is
   retried with the same bytes and settles once; `503`/connection errors
-  wait for the next run; `422` holds with back-off; `413` is set aside.
+  wait for the next run; `422` holds with back-off (shown as a likely
+  machine id mismatch); `413` splits the batch in halves down to single
+  lines, and a single line still refused is set aside and never collected
+  again. A batch gone from an http outbox without a receipt is collected
+  again, never counted as shipped.
 - **Per-destination ship state.** Each destination has its own outbox and
   state (`outbox-<name>/`, `ship-<name>.db`, both in backups), so a second
   hub gets its own copy. The rsync destination keeps `outbox/` and
   `ship.db`: existing machines move nothing and re-send nothing.
-- **`ship --policy FILE` / `AGENT_HISTORY_SHIP_POLICY`**: an allow-list of
-  agents and projects, applied to the preview, backfill, `sync`, queueing and
-  every retry. http destinations ship nothing without one; the rsync
-  destination is unchanged without one.
+- **Ship policy per destination**: an allow-list of agents and projects,
+  applied to the preview, backfill, `sync`, queueing and every retry.
+  `AGENT_HISTORY_SHIP_POLICY_<NAME>` for one destination,
+  `AGENT_HISTORY_SHIP_POLICY` for every http destination, `ship --policy
+  FILE` for the http destinations being shipped (and the rsync one only with
+  `--to ssh`). http destinations ship nothing without one; the rsync
+  destination is filtered only by `AGENT_HISTORY_SHIP_POLICY_SSH` or
+  `--to ssh --policy`, so a policy for a new hub never narrows the existing
+  one. `~` matches only this account's own home, a `..` segment is never
+  allowed, and a changed policy restarts that destination's backfill.
 - `ship --status` and `ship --to NAME`; `doctor` lists every destination
   with its waiting and held batches.
 - Redaction patterns for Boat API keys and age secret keys.
