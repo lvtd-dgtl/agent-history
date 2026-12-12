@@ -156,6 +156,45 @@ def test_errors_name_the_line():
     assert caught.value.line == 3 and "machine" in str(caught.value)
 
 
+def test_every_refusal_names_its_rule():
+    for name, body in REFUSED.items():
+        with pytest.raises(wire.BatchError) as caught:
+            wire.validate_batch(body, MACHINE)
+        assert caught.value.code, name
+
+
+def test_ships_queue_time_check_is_wires_rules_less_the_machine():
+    """ship.contract_problem is wire.check_row without the machine check:
+    on every one-line case it refuses exactly what upload refuses, except a
+    machine claim, which only the hub (holding the token) can judge."""
+    from agent_history import ship
+
+    checked = 0
+    for name, body in {**REFUSED, **ACCEPTED}.items():
+        lines = body.rstrip(b"\n").split(b"\n")
+        try:
+            row = json.loads(lines[-1])
+        except ValueError:
+            continue
+        if len(lines) != 1 or not isinstance(row, dict) or b"NaN" in body \
+                or b"Infinity" in body or "duplicate" in name:
+            continue  # several lines, or a parse-level rule ship never meets
+        try:
+            wire.validate_batch(body, MACHINE)
+            upload = None
+        except wire.BatchError as exc:
+            upload = exc.code
+        if upload == "machine":  # judged as if the claim were right
+            try:
+                wire.check_row(dict(row, machine=MACHINE), MACHINE)
+                upload = None
+            except wire.BatchError as exc:
+                upload = exc.code
+        assert ship.contract_problem(row) == upload, name
+        checked += 1
+    assert checked > 30
+
+
 def test_parse_batch_yields_records_for_the_token_machine():
     (rec,) = wire.parse_batch(line(session_uid=UID, aliases=[["source", "x"], ["bridge", "cse_1"]]),
                               MACHINE)

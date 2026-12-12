@@ -43,7 +43,7 @@ import uuid
 from collections import Counter, deque
 from pathlib import Path
 
-from . import adapters, config, redact, sessions, stitch, store, textproc
+from . import adapters, config, redact, sessions, stitch, store, textproc, wire
 from . import policy as policy_mod
 from .adapters import clean_agent_id, clean_agent_type, clean_session_ref
 
@@ -51,7 +51,7 @@ BATCH_LINES = 2000
 # A batch never holds more than this many encoded bytes, each line counted
 # with its newline: the most a SessionHull hub accepts in one POST.
 MAX_BATCH_BYTES = 1024 * 1024
-FORMAT = 1
+FORMAT = wire.FORMAT
 UPLOAD_GROUP = 200      # batch files per rsync call (keeps argv short)
 BACKFILL_PAGE = 500
 
@@ -336,50 +336,18 @@ TOO_BIG = ".too-big"
 
 # Agents that are not transcripts: an http (SessionHull M1) hub refuses the
 # whole batch if any line carries one, whatever the ship policy says.
-NOT_TRANSCRIPTS = frozenset({"fact", "note", "job", "facts", "notes", "jobs"})
-_ROLES = frozenset({"user", "assistant", "system", "tool"})
-_STRINGS = ("agent", "session_id", "timestamp", "origin", "cwd", "text")
+NOT_TRANSCRIPTS = wire.DENIED_AGENTS
 
 
 def contract_problem(line: dict) -> str | None:
     """Why an http hub would refuse ``line`` (and with it the whole batch),
-    or None. The rules of SessionHull's FORMAT 1 validator, less the machine
-    check (the token decides that): a transcript agent; the six core fields
-    strings (``cwd``/``origin`` may be empty, ``agent``/``text`` not blank);
-    a known role; no ``\\x1f`` in agent, session id or origin; optional
-    fields of the right type; ``session_uid`` a canonical UUID; the line
-    encodable as strict UTF-8 without NaN."""
-    if type(line.get("v")) is not int or line["v"] != FORMAT:
-        return "v"
-    if line.get("agent") in NOT_TRANSCRIPTS:
-        return "not_transcript"
-    for key in _STRINGS:
-        if not isinstance(line.get(key), str):
-            return key
-    if not line["agent"].strip():
-        return "agent"
-    if not line["text"].strip():
-        return "text"
-    if line.get("role") not in _ROLES:
-        return "role"
-    if any("\x1f" in line[k] for k in ("agent", "session_id", "origin")):
-        return "separator"
-    for key in ("agent_id", "agent_type", "fork_of"):
-        if key in line and not isinstance(line[key], str):
-            return key
-    if type(line.get("sidechain", False)) is not bool:
-        return "sidechain"
-    if "session_uid" in line and not sessions.valid_uid(line["session_uid"]):
-        return "session_uid"
-    aliases = line.get("aliases", [])
-    if not isinstance(aliases, list) or not all(
-            isinstance(pair, list) and len(pair) == 2
-            and all(isinstance(x, str) for x in pair) for pair in aliases):
-        return "aliases"
+    as ``wire``'s short rule code (``role``, ``not_transcript``, ...), or
+    None. The hub's own rules (``wire.check_row``), less the machine check:
+    at queue time the machine is this shipper's, and the token decides it."""
     try:
-        json.dumps(line, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (ValueError, UnicodeError):
-        return "encoding"
+        wire.check_row(line, None)
+    except wire.BatchError as exc:
+        return exc.code or "invalid"
     return None
 
 

@@ -44,13 +44,17 @@ SHIPPABLE_KINDS = frozenset(sessions.ALIAS_KINDS) - {"source", "uid"}
 
 
 class BatchError(ValueError):
-    """A batch (or one line of it) is not acceptable. ``line`` is 1-based."""
+    """A batch (or one line of it) is not acceptable. ``line`` is 1-based;
+    ``code`` is a short stable name for the rule a line broke (``role``,
+    ``not_transcript``, ...), which ``ship`` records as ``invalid:<code>``."""
 
     status = 422
 
-    def __init__(self, reason: str, line: int | None = None) -> None:
+    def __init__(self, reason: str, line: int | None = None,
+                 code: str | None = None) -> None:
         self.reason = reason
         self.line = line
+        self.code = code
         super().__init__(f"line {line}: {reason}" if line else reason)
 
 
@@ -61,67 +65,76 @@ class BatchTooLarge(BatchError):
 def check_machine(name: object) -> str:
     """``name`` if it is a valid machine id (and so a safe directory name)."""
     if not isinstance(name, str) or not MACHINE.fullmatch(name):
-        raise BatchError(f"invalid machine id {name!r}")
+        raise BatchError(f"invalid machine id {name!r}", code="machine")
     return name
 
 
 def _distinct(pairs: list) -> dict:
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise BatchError("duplicate JSON key")
+        raise BatchError("duplicate JSON key", code="json")
     return fields
 
 
 def _no_constant(value: str):
-    raise BatchError(f"non-finite number {value}")
+    raise BatchError(f"non-finite number {value}", code="json")
 
 
 def check_line(line: str | bytes, machine: str, *, number: int | None = None) -> dict:
     """One strictly valid upload line as a dict, or BatchError."""
-    def bad(reason: str) -> BatchError:
-        return BatchError(reason, number)
-
     try:
         if isinstance(line, bytes):
             line = line.decode("utf-8")
         row = json.loads(line, object_pairs_hook=_distinct, parse_constant=_no_constant)
     except BatchError as exc:
-        raise bad(exc.reason) from None
+        raise BatchError(exc.reason, number, exc.code) from None
     except (ValueError, RecursionError) as exc:
-        raise bad(f"not JSON ({type(exc).__name__})") from None
+        raise BatchError(f"not JSON ({type(exc).__name__})", number, "json") from None
+    return check_row(row, machine, number=number)
+
+
+def check_row(row: object, machine: str | None, *, number: int | None = None) -> dict:
+    """The rules for one parsed line: ``row`` if it is valid, else BatchError
+    with a ``code``. ``machine`` None skips the machine check, and only the
+    shipper may pass it: at queue time the machine is its own, and the hub
+    checks the claim against the token anyway. A hub always passes one."""
+    def bad(reason: str, code: str) -> BatchError:
+        return BatchError(reason, number, code)
+
     if not isinstance(row, dict):
-        raise bad("not a JSON object")
+        raise bad("not a JSON object", "not_object")
     if type(row.get("v")) is not int or row["v"] != FORMAT:
-        raise bad("v must be the integer 1")
-    if row.get("machine") != machine:
-        raise bad("machine does not match the uploader's identity")
+        raise bad("v must be the integer 1", "v")
+    if machine is not None and row.get("machine") != machine:
+        raise bad("machine does not match the uploader's identity", "machine")
     if row.get("role") not in ROLES:
-        raise bad("role must be user, assistant, system or tool")
+        raise bad("role must be user, assistant, system or tool", "role")
     for key in REQUIRED:
         if not isinstance(row.get(key), str):
-            raise bad(f"{key} must be a string")
-    if not row["agent"].strip() or not row["text"].strip():
-        raise bad("agent and text must not be blank")
+            raise bad(f"{key} must be a string", key)
+    for key in ("agent", "text"):
+        if not row[key].strip():
+            raise bad("agent and text must not be blank", key)
     if row["agent"] in DENIED_AGENTS:
-        raise bad(f"agent {row['agent']!r} is not a transcript")
+        raise bad(f"agent {row['agent']!r} is not a transcript", "not_transcript")
     if any("\x1f" in row[k] for k in ("agent", "session_id", "origin")):
-        raise bad("control character \\x1f in an id field")
+        raise bad("control character \\x1f in an id field", "separator")
     for key in ("agent_id", "agent_type", "fork_of"):
         if key in row and not isinstance(row[key], str):
-            raise bad(f"{key} must be a string")
+            raise bad(f"{key} must be a string", key)
     if type(row.get("sidechain", False)) is not bool:
-        raise bad("sidechain must be a boolean")
+        raise bad("sidechain must be a boolean", "sidechain")
     if "session_uid" in row and not sessions.valid_uid(row["session_uid"]):
-        raise bad("session_uid must be a canonical lowercase UUID")
+        raise bad("session_uid must be a canonical lowercase UUID", "session_uid")
     aliases = row.get("aliases", [])
     if not isinstance(aliases, list) or not all(
             isinstance(pair, list) and len(pair) == 2
             and all(isinstance(x, str) for x in pair) for pair in aliases):
-        raise bad("aliases must be a list of [kind, value] string pairs")
+        raise bad("aliases must be a list of [kind, value] string pairs", "aliases")
     try:  # lone surrogates and numbers JSON cannot carry back out
         json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, RecursionError):
-        raise bad("not encodable as strict UTF-8 JSON") from None
+        raise bad("not encodable as strict UTF-8 JSON", "encoding") from None
     return row
 
 
@@ -130,12 +143,13 @@ def validate_batch(body: bytes, machine: str) -> list[dict]:
     BatchTooLarge) for the first line that is not, and then nothing of the
     batch may be written. ``machine`` is the uploader's authenticated id."""
     if len(body) > MAX_BATCH_BYTES:
-        raise BatchTooLarge(f"batch is {len(body)} bytes; the limit is {MAX_BATCH_BYTES}")
+        raise BatchTooLarge(f"batch is {len(body)} bytes; the limit is {MAX_BATCH_BYTES}",
+                            code="too_big")
     check_machine(machine)
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
-        raise BatchError("batch is not UTF-8") from None
+        raise BatchError("batch is not UTF-8", code="json") from None
     # At most one trailing newline: a blank line anywhere is refused.
     lines = text.removesuffix("\n").split("\n")
     return [check_line(line, machine, number=n) for n, line in enumerate(lines, 1)]
