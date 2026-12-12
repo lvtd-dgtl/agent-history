@@ -349,6 +349,8 @@ def test_token_and_query_travel_only_where_they_should(hub, local_index, monkeyp
         assert READ_TOKEN not in text and INGEST_TOKEN not in text
 
 
+@pytest.mark.skipif(config.WINDOWS, reason="Windows has no POSIX mode bits: a 0644 "
+                    "token file does not exist there, and read_token skips the check")
 def test_loose_read_token_file_fails_open_without_printing_it(
         hub, local_index, tmp_path, capsys):
     _token_file(tmp_path / "read.token", READ_TOKEN, mode=0o644)

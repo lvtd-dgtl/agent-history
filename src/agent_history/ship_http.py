@@ -103,6 +103,9 @@ def read_token(path: str) -> str:
                              f"{exc.strerror or 'not found'}") from exc
     if not stat.S_ISREG(st.st_mode):
         raise TransportError(f"hub token file {p} is not a regular file")
+    # Owner-only is a POSIX check. Windows has no mode bits or uid (Python
+    # reports 0o666 or 0o444 and uid 0 for every file); access there is the
+    # ACL's, and a file under the user's profile is private by default.
     if not config.WINDOWS:
         if st.st_mode & 0o077:
             raise TransportError(
