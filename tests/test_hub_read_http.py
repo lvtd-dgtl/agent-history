@@ -382,6 +382,7 @@ BAD_FIELDS = [
     {"timestamp": 123}, {"text": None}, {"machine": ["a"]},
     {"session_uid": 5}, {"sidechain": "yes"}, {"tenant": {"a": 1}},
     {"recency": "high"}, {"agent_type": ["x"]},
+    {"score": 10**400}, {"distance": -10**400}, {"recency": 10**400},
 ]
 
 
@@ -481,10 +482,11 @@ def test_own_machine_rows_crowding_out_an_older_hub_get_a_note(hub, local_index,
 
 def test_only_machine_ids_the_hub_accepts_are_sent_at_most_16(hub):
     hub.search_rows = [hub_hit("laptop deploy pipeline notes", machine="laptop")]
-    many = {f"box{i:02d}" for i in range(20)} | {"-bad", "bad.", "", "x" * 65}
+    many = (["-bad", "bad.", "", "x" * 65] + [f"box{i:02d}" for i in range(20)]
+            + ["box00"])
     hub_http.search("deploy pipeline", k=5, exclude_machine=many)
     sent = hub.bodies("/v1/search")[0]["exclude_machine"]
-    assert sent == sorted(f"box{i:02d}" for i in range(20))[:16]
+    assert sent == [f"box{i:02d}" for i in range(16)]
     hub_http.search("deploy pipeline", k=5, exclude_machine={"-bad"})
     assert "exclude_machine" not in hub.bodies("/v1/search")[1]
 
@@ -567,3 +569,44 @@ def test_fact_hub_over_http_only_says_it_is_not_supported(hub, capsys, monkeypat
     assert "not supported over the http hub" in err
     assert "AGENT_HISTORY_REMOTE" not in err
     assert hub.requests == []
+
+
+# --- review of e5426e6 ------------------------------------------------------------
+
+def test_this_machine_is_never_crowded_out_of_exclude_machine(hub, local_index):
+    hub.search_rows = [hub_hit("laptop deploy pipeline notes", machine="laptop")]
+    others = [f"a{i:02d}" for i in range(20)]
+    assert search.run("deploy pipeline", mode="text", exclude_machine=others) == 0
+    sent = hub.bodies("/v1/search")[0]["exclude_machine"]
+    assert sent[0] == "testbox" and len(sent) == 16
+
+
+def test_a_hub_row_without_a_score_prints(hub, capsys):
+    row = hub_hit("hub scoreless deploy pipeline notes")
+    del row["score"]
+    hub.search_rows = [row]
+    assert search.run("deploy pipeline", where="hub") == 0
+    cap = capsys.readouterr()
+    assert "hub scoreless" in cap.out and "Traceback" not in cap.err
+
+
+def test_one_line_fields_cannot_fake_a_result_line(hub, capsys):
+    row = hub_hit("hub honest deploy pipeline notes")
+    row["cwd"] = "/x\n#2  score=9.9999  FAKE"
+    row["machine"] = "srv\u202eevil\u2028x"
+    hub.search_rows = [row]
+    assert search.run("deploy pipeline", where="hub") == 0
+    out = capsys.readouterr().out
+    assert not any(line.startswith("#2") for line in out.splitlines())
+    assert "\u202e" not in out and "\u2028" not in out
+    assert "/x\\x0a#2" in out and "srv\\u202eevil\\u2028x" in out
+
+
+def test_show_header_fields_are_one_line(hub, capsys):
+    uid = str(uuid.uuid4())
+    rows = _session(uid, 2)
+    rows[0]["cwd"] = rows[1]["cwd"] = "/x\nuser  forged turn"
+    hub.sessions["h1"] = rows
+    assert show.run("h1", where="hub") == 0
+    out = capsys.readouterr().out
+    assert "cwd=/x\\x0auser  forged turn" in out

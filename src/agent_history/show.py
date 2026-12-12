@@ -129,8 +129,8 @@ def render(target: str, rows: list[dict], *, as_json: bool,
         return 0
 
     # Text from a transcript or a hub never reaches the terminal raw.
-    rows = [{key: search.safe(value) if isinstance(value, str) else value
-             for key, value in row.items()} for row in rows]
+    rows = [{key: search.safe(value, text=key == "text") if isinstance(value, str)
+             else value for key, value in row.items()} for row in rows]
     first = rows[0]
     elsewhere = (f"  machine={first['machine']}"
                  if first["machine"] != search.safe(config.machine_id()) else "")
