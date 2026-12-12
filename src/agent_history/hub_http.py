@@ -75,8 +75,8 @@ def search(query: str, *, k: int, machine: str | None = None,
     """The hub's rows for ``query``: agent-history ``search_rows`` dicts,
     in the hub's rank order. ``project`` is the hub's name for ``--cwd`` (a
     substring of the directory). ``exclude_machine`` asks the hub to leave
-    those machines out before it picks k (at most 16 that pass its id rule
-    are sent; a hub older than the field ignores it, so callers still filter
+    those machines out before it picks k (the first 16 that pass its id
+    rule are sent, in the order given; a hub older than the field ignores it, so callers still filter
     the rows). Raises remote.RemoteError."""
     if _blank(query) or len(query) > QUERY_MAX:
         raise remote.RemoteError(
@@ -92,8 +92,8 @@ def search(query: str, *, k: int, machine: str | None = None,
         if len(value) > QUERY_MAX:
             raise remote.RemoteError(f"the http hub's {name} filter is too long")
         payload[name] = value
-    excluded = sorted(m for m in set(exclude_machine or ())
-                      if isinstance(m, str) and _HUB_MACHINE.fullmatch(m))
+    excluded = [m for m in dict.fromkeys(exclude_machine or ())
+                if isinstance(m, str) and _HUB_MACHINE.fullmatch(m)]
     if excluded:
         payload["exclude_machine"] = excluded[:EXCLUDE_MAX]
     return _rows(_call("/v1/search", payload), max_rows=SEARCH_K_MAX)
@@ -197,10 +197,17 @@ def _checked(item) -> dict | None:
             return None
     for name in _NUM_FIELDS:
         value = row.get(name)
-        if value is not None and (
-                isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
+        try:
+            number = float(value)   # an int past float range overflows
+        except OverflowError:
+            return None
+        if not math.isfinite(number):
+            return None
+        row[name] = number
     if "sidechain" in row and row["sidechain"] is not None \
             and not isinstance(row["sidechain"], bool):
         return None

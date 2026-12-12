@@ -489,12 +489,12 @@ def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
     skip = set(exclude_machine or ())
     narrowing = bool(filters or skip or window or per_session
                      or recency is not None)
+    own = config.machine_id()
     rows = hub_http.search(query, k=hub_http.SEARCH_K_MAX if narrowing else k,
                            machine=machine, agent=agent, project=cwd,
-                           exclude_machine=skip)
+                           exclude_machine=sorted(skip, key=lambda m: (m != own, m)))
     rows = [{**_HUB_DEFAULTS, **row} for row in rows]
     sent = len(rows)
-    own = config.machine_id()
     own_dropped = sum(1 for r in rows if r.get("machine") == own and own in skip)
     skipped = 0
     if skip:
@@ -590,7 +590,7 @@ def fuse(lists: list[list[dict]], *, sort: str, k: int,
 _HUB_DEFAULTS = {"agent": "?", "file": "", "session_id": "",
                  "session_uid": None, "cwd": "",
                  "timestamp": "", "role": "?", "machine": "hub",
-                 "distance": None}
+                 "distance": None, "score": None}
 
 
 def _as_dict(row: tuple) -> dict:
@@ -633,20 +633,34 @@ def sub_label(row: dict) -> str:
     return " [" + " ".join(parts) + "]"
 
 
-_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# C0 and C1 controls and DEL, except newline and tab; and the bidirectional
+# overrides and isolates, which reorder what is shown.
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+# A one-line field also loses newline, tab and the Unicode line breaks, so it
+# cannot print a line that looks like another result.
+_FIELD_CONTROL = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
-def safe(value) -> str:
-    """``value`` for a terminal: C0 and C1 control characters, DEL included,
-    are written as ``\\xNN`` so text from a transcript or a hub cannot move
-    the cursor, clear the screen or set the clipboard. Newline and tab stay."""
-    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", str(value))
+def _escape(match: re.Match) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def safe(value, text: bool = False) -> str:
+    """``value`` for a terminal. Control characters (C0, C1, DEL) and the
+    bidi overrides are written as ``\\xNN`` / ``\\uNNNN``, so text from a
+    transcript or a hub cannot move the cursor, clear the screen, set the
+    clipboard or reorder what is shown. A message body (``text=True``) keeps
+    its newlines and tabs; any other field is one line."""
+    pattern = _CONTROL if text else _FIELD_CONTROL
+    return pattern.sub(_escape, str(value))
 
 
 def _print_row(position: int, result: dict, full: bool,
                label_tenant: bool = False) -> None:
-    result = {**result, **{name: safe(result[name]) for name in (
-        "text", "machine", "cwd", "agent", "role", "file", "timestamp",
+    result = {**result, **{name: safe(result[name], text=name == "text")
+                           for name in ("text", "machine", "cwd", "agent", "role", "file", "timestamp",
         "tenant", "agent_id", "agent_type", "profile")
         if isinstance(result.get(name), str)}}
     if isinstance(result.get("fact"), dict) and isinstance(
