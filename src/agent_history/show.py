@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import sys
 
-from . import config, remote, search, sessions, store
+from . import config, remote, search, sessions, store, timeaxis
 
 PER_CHUNK_CHARS = 2000
 
@@ -37,10 +37,14 @@ def rows_for(target: str, *, around: str | None = None,
 
     if around and len(rows) > limit:
         # Centre the window on the chunk nearest the given timestamp.
-        centre = max(
-            range(len(rows)),
-            key=lambda i: _prefix_len(rows[i][4] or "", around),
-        )
+        anchor = timeaxis.instant(around)
+        if anchor == float("-inf"):
+            # Retain prefix matching for partial timestamps.
+            centre = max(range(len(rows)),
+                         key=lambda i: _prefix_len(rows[i][4] or "", around))
+        else:
+            centre = min(range(len(rows)),
+                         key=lambda i: abs(timeaxis.instant(rows[i][4]) - anchor))
         start = max(0, min(centre - limit // 2, len(rows) - limit))
         rows = rows[start:start + limit]
     elif len(rows) > limit:
@@ -68,7 +72,7 @@ def rows_for(target: str, *, around: str | None = None,
 
 def run(target: str, *, around: str | None = None, limit: int = 40,
         as_json: bool = False, where: str | None = None,
-        tenant: str | None = None) -> int:
+        tenant: str | None = None, tz: str = "utc") -> int:
     """``where`` is None (local first, then the hub), "local", or "hub"."""
     configured = config.remote_url()
     if where == "hub" and not configured:
@@ -86,12 +90,12 @@ def run(target: str, *, around: str | None = None, limit: int = 40,
     if not rows and configured and where != "local":
         # A hit from another machine is not in the local index; the hub has it.
         return remote.passthrough(remote.show_args(
-            target, around=around, limit=limit, as_json=as_json, tenant=tenant))
-    return render(target, rows, as_json=as_json)
+            target, around=around, limit=limit, as_json=as_json, tenant=tenant, tz=tz))
+    return render(target, rows, as_json=as_json, tz=tz)
 
 
 def render(target: str, rows: list[dict], *, as_json: bool,
-           tenant: str | None = None) -> int:
+           tenant: str | None = None, tz: str = "utc") -> int:
     """Print a conversation. ``tenant`` is labelled when a hub serves several."""
     if not rows:
         print(f"(nothing indexed for {target!r} — pass an origin path or "
@@ -114,7 +118,7 @@ def render(target: str, rows: list[dict], *, as_json: bool,
     print(f"origin: {first['file']}")
     print()
     for row in rows:
-        stamp = (row["timestamp"] or "")[:19]
+        stamp = timeaxis.display(row["timestamp"], tz)
         print(f"[{stamp}] {row['role']}{search.sub_label(row)}:")
         for line in row["text"][:PER_CHUNK_CHARS].splitlines():
             print(f"  {line}")

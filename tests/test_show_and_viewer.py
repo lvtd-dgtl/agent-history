@@ -118,3 +118,16 @@ def test_viewer_binds_loopback_and_serves_the_api(conversation, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_around_compares_instants_across_offsets(conversation):
+    rows = show.rows_for("s1", around="2025-12-31T23:02:00-05:00", limit=1)
+    assert rows[0]["timestamp"] == "2026-01-01T04:00:00Z"
+
+
+def test_show_marks_utc_without_changing_json(conversation, capsys):
+    rows = show.rows_for("s1", limit=1)
+    show.render("s1", rows, as_json=False)
+    assert "2026-01-01T06:00:00Z" in capsys.readouterr().out
+    show.render("s1", rows, as_json=True, tz="local")
+    assert "2026-01-01T06:00:00Z" in capsys.readouterr().out

@@ -202,7 +202,8 @@ $ agent-history eval queries.jsonl --mode all      # hit@1, recall@k, MRR
 $ agent-history sessions                    # the 20 most recently active sessions
 $ agent-history sessions -n 50 --cwd myapp  # more, from one directory (--json too)
 $ agent-history show <session-or-origin>    # the conversation around a hit
-$ agent-history show s1 --around 2026-06-14T22:03  # centred on a timestamp
+$ agent-history show s1 --around 2026-06-14T22:03Z  # UTC or an explicit offset
+$ agent-history show s1 --tz local         # search and show default to UTC
 $ agent-history serve                       # web viewer at http://127.0.0.1:8127
 
 $ agent-history ship                        # send redacted records to the hub

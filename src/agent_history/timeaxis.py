@@ -56,6 +56,20 @@ def iso(epoch: float) -> str:
     return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).isoformat()
 
 
+def display(timestamp: str | None, tz: str, *, precision: str = "seconds") -> str:
+    """Show an instant with its zone, keeping unparseable values unmodified."""
+    when = instant(timestamp)
+    if when == float("-inf"):
+        return timestamp or ""
+    try:
+        value = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+        if tz == "local":
+            return value.astimezone().isoformat(timespec=precision)
+        return value.isoformat(timespec=precision).removesuffix("+00:00") + "Z"
+    except (ValueError, OverflowError, OSError):
+        return timestamp or ""
+
+
 def local(timestamp: str | None, length: int = 16) -> str:
     """A stored timestamp shown in this machine's local time, ``YYYY-MM-DD
     HH:MM`` cut to ``length`` — so a fact set ``--since 2026-10-11`` reads
