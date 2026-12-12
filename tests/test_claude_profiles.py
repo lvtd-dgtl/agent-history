@@ -155,6 +155,8 @@ def test_windows_profile_with_only_a_second_account_is_found(home, isolated_env,
     # Shipped from a Windows machine and read on a Linux hub.
     ("C:\\Users\\me\\.claude-org\\projects\\C--Users-me\\abc.jsonl", "claude-org"),
     ("C:\\Users\\me\\.claude\\projects\\C--Users-me\\abc.jsonl", "claude"),
+    ("\\Users\\me\\.claude-org\\projects\\C--Users-me\\abc.jsonl", "claude-org"),
+    (".claude-org\\projects\\C--Users-me\\abc.jsonl", "claude-org"),
     # On POSIX a backslash is part of a filename, not a separator.
     ("/home/u/.claude-team\\west/projects/-w/abc.jsonl", "claude-team\\west"),
     ("/home/u/.claude-client-x/projects/-w/abc.jsonl", "claude-client-x"),

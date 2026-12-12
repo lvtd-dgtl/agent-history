@@ -34,12 +34,16 @@ def origin_parts(origin: str) -> tuple[str, ...]:
     """The path segments of a stored origin, whatever OS wrote it.
 
     A hub on Linux holds origins shipped from Windows (C:\\Users\\me\\...),
-    which PurePath there would read as one segment. Only a drive-letter or
-    UNC spelling is read as Windows: on POSIX a backslash is a legal filename
-    character (~/.claude-team\\west), so anything else is read as POSIX."""
+    which PurePath there would read as one segment. On POSIX, though, a
+    backslash is a legal filename character (~/.claude-team\\west). So:
+    a drive-letter or UNC spelling is Windows; an absolute POSIX path or
+    any path with a forward slash is POSIX; a remaining backslash path
+    (relative, or rooted without a drive: \\Users\\me\\...) is Windows."""
     if _WINDOWS_ORIGIN.match(origin):
         return PureWindowsPath(origin).parts
-    return PurePosixPath(origin).parts
+    if "/" in origin or "\\" not in origin:
+        return PurePosixPath(origin).parts
+    return PureWindowsPath(origin).parts
 
 
 def clean_agent_id(value: object) -> str | None:

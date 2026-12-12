@@ -211,6 +211,9 @@ def test_windows_profile_with_only_a_second_account_is_found(home, isolated_env,
     ("C:\\Users\\dana\\.codex-boat\\sessions\\2026\\12\\11\\rollout-x.jsonl", "codex-boat"),
     ("C:\\Users\\dana\\.codex\\sessions\\2026\\12\\11\\rollout-x.jsonl", "codex"),
     ("\\\\nas\\home\\dana\\.codex-boat\\sessions\\2026\\rollout-x.jsonl", "codex-boat"),
+    # Drive-less rooted and relative Windows spellings.
+    ("\\Users\\dana\\.codex-boat\\sessions\\2026\\rollout-x.jsonl", "codex-boat"),
+    (".codex-boat\\sessions\\2026\\12\\11\\rollout-x.jsonl", "codex-boat"),
     # On POSIX a backslash is part of a filename, not a separator.
     ("/home/u/.codex-team\\west/sessions/2026/12/11/rollout-x.jsonl", "codex-team\\west"),
     ("/srv/work-account/sessions/2026/12/11/rollout-x.jsonl", None),
