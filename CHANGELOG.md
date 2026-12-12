@@ -11,6 +11,15 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Operators
+- **Re-pairing after `backup restore`.** On a hub (`AGENT_HISTORY_HUB=1`) or
+  any HTTP `mcp serve`, the re-pairing lock is checked when the server
+  starts: a restore on a live hub keeps serving until the next restart, and
+  then the unit fails (with `Restart=on-failure` it keeps retrying and
+  failing) until `agent-history backup confirm-pairing` is run. Restoring
+  any tenant blocks the shared server. A restore that fails part-way sets
+  no lock. Local stdio `mcp serve` (a laptop) only prints a warning.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

@@ -253,3 +253,31 @@ def test_restore_dry_run_mentions_the_inbox_and_re_pairing(hub, fake_embed, caps
     out = capsys.readouterr().out
     assert "hub inbox" in out and "confirm-pairing" in out
     assert backup.pairing_required() is None
+
+
+def _restored_marker():
+    (config.data_home() / backup.PAIRING_MARKER).parent.mkdir(parents=True, exist_ok=True)
+    (config.data_home() / backup.PAIRING_MARKER).write_text('{"restored_from": "x"}\n')
+
+
+def test_a_restore_only_warns_local_stdio_serving(hub, monkeypatch, capsys):
+    pytest.importorskip("mcp")
+    monkeypatch.delenv("AGENT_HISTORY_HUB", raising=False)
+    monkeypatch.delenv("AGENT_HISTORY_MCP_TOKEN", raising=False)
+    _restored_marker()
+    # Past the pairing gate with a warning; it stops at the missing token.
+    assert mcp_server.serve(transport="stdio") == 1
+    err = capsys.readouterr().err
+    assert "warning: restored from a backup" in err
+    assert "stdio needs AGENT_HISTORY_MCP_TOKEN" in err
+
+
+def test_a_restore_blocks_stdio_serving_on_a_hub(hub, monkeypatch, capsys):
+    pytest.importorskip("mcp")
+    monkeypatch.setenv("AGENT_HISTORY_HUB", "1")
+    monkeypatch.delenv("AGENT_HISTORY_MCP_TOKEN", raising=False)
+    _restored_marker()
+    assert mcp_server.serve(transport="stdio") == 1
+    err = capsys.readouterr().err
+    assert "error: restored from a backup" in err
+    assert "stdio needs" not in err

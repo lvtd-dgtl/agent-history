@@ -818,13 +818,18 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
         return 1
     from .backup import pairing_blockers
 
+    # A restore revives old pairings, so a hub (or anything serving over
+    # HTTP) waits for an operator to re-pair. Local stdio use on a laptop is
+    # one user's own data, so it only warns.
     blocked = pairing_blockers()
     if blocked:
-        print("error: restored from a backup, so tokens and machine pairings must be "
-              "re-issued or checked before serving: " + "; ".join(blocked) + ". Then run "
-              "`agent-history backup confirm-pairing` (with --tenant for a tenant).",
-              file=sys.stderr)
-        return 1
+        why = ("restored from a backup, so tokens and machine pairings must be "
+               "re-issued or checked: " + "; ".join(blocked) + ". Then run "
+               "`agent-history backup confirm-pairing` (with --tenant for a tenant).")
+        if transport != "stdio" or config.hub_mode():
+            print(f"error: {why}", file=sys.stderr)
+            return 1
+        print(f"warning: {why}", file=sys.stderr)
 
     if transport == "stdio":
         # No headers on stdio: the caller proves itself once, with a token in
