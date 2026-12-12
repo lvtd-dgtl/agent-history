@@ -1404,7 +1404,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint |
 | `AGENT_HISTORY_ALLOW_REMOTE` | – | Set to `1` to permit a non-loopback `OLLAMA_URL` |
 | `AGENT_HISTORY_PROJECTS` | every `~/.claude*/projects` + `$CLAUDE_CONFIG_DIR/projects` | Claude Code transcript root; when set, replaces profile discovery on this side (the WSL Windows side is still scanned) |
-| `AGENT_HISTORY_CODEX` | every `~/.codex*/sessions` + `$CODEX_HOME/sessions` | Codex rollout root; when set, replaces all Codex discovery, including the WSL Windows side |
+| `AGENT_HISTORY_CODEX` | every `~/.codex*/sessions` + `$CODEX_HOME/sessions` | Codex rollout roots, os.pathsep-separated; when set, replaces all Codex discovery, including the WSL Windows side |
 | `AGENT_HISTORY_OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | OpenCode database |
 | `AGENT_HISTORY_HERMES_DIRS` | `~/.hermes*` | Hermes profile homes, os.pathsep-separated |
 | `AGENT_HISTORY_OPENCLAW_DIRS` | `~/.openclaw` | OpenClaw state roots, os.pathsep-separated |

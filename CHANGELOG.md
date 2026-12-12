@@ -19,7 +19,9 @@ they have no corresponding tags.
   `$CODEX_HOME/sessions` when it points elsewhere, on this side and in the
   WSL Windows profile, the way Claude Code profiles already were. A Windows
   profile that only has a second Codex account is now found too.
-  `AGENT_HISTORY_CODEX` still replaces discovery with the one root it names.
+  `AGENT_HISTORY_CODEX` still replaces discovery, and now takes an
+  os.pathsep-separated list, so on WSL with several Windows accounts that
+  have Codex sessions you can name yours (the note printed then says so).
 - Search, `sessions` and the MCP tools say which Codex account a hit came
   from: `profile` is `codex`, `codex-boat`, ... in `--json` output, and text
   output tags non-default accounts as `codex[codex-boat]/user`. Like the
@@ -30,8 +32,14 @@ they have no corresponding tags.
 - A profile directory reached two ways (a symlinked `sessions/`, as in T3
   Code's Codex "shadow home", or a symlinked whole profile) is read once, and
   the spelling kept is the real directory rather than the alias, so the
-  profile name read from it is the real one. This applies to Claude Code
-  profiles as well.
+  profile name read from it is the real one. A spelling whose home carries
+  the profile name wins over one that does not (`~/.codex-boat` linked to
+  `/data/boat` with `CODEX_HOME=/data/boat` stays `codex-boat`), and Windows
+  directory junctions count as aliases. This applies to Claude Code profiles
+  as well.
+- The Claude Code and Codex profile is read correctly from a Windows path
+  (`C:\Users\me\.claude-org\...`) on any OS, so a Linux hub labels hits
+  shipped from Windows machines.
 
 ## [0.20.1] — 2026-11-26
 

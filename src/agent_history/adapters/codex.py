@@ -13,12 +13,12 @@ indexed twice.
 from __future__ import annotations
 
 import json
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, origin_parts
 
 AGENT = "codex"
 
@@ -43,7 +43,7 @@ def profile_of(origin: str) -> str | None:
     before profiles were tracked. None for any other root, such as
     $AGENT_HISTORY_CODEX or a $CODEX_HOME not named .codex*.
     """
-    parts = PurePath(origin).parts
+    parts = origin_parts(origin)
     # The last "sessions" segment: Codex's own date folders never equal it.
     for i in range(len(parts) - 1, 0, -1):
         if parts[i] == "sessions":

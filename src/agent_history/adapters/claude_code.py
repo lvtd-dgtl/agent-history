@@ -21,12 +21,13 @@ import dataclasses
 import datetime
 import json
 import re
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import (Record, clean_agent_id, clean_agent_type, clean_session_ref)
+from . import (Record, clean_agent_id, clean_agent_type, clean_session_ref,
+               origin_parts)
 
 AGENT = "claude-code"
 
@@ -373,7 +374,7 @@ def profile_of(origin: str) -> str | None:
     a $CLAUDE_CONFIG_DIR or $AGENT_HISTORY_PROJECTS not named .claude*: a
     directory called "projects" alone says nothing about which account wrote it.
     """
-    parts = PurePath(origin).parts
+    parts = origin_parts(origin)
     # The last "projects" segment: a home or repo path may contain the word,
     # but Claude Code's own slugs and session directories never equal it.
     for i in range(len(parts) - 1, 0, -1):

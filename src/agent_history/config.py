@@ -312,20 +312,50 @@ def _claude_profiles_in(home: Path) -> list[Path]:
     return _profiles_in(home, CLAUDE_PROFILE_MARKER)
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_link(p: Path) -> bool:
+    """A symlink, or on Windows a directory junction (which is_symlink()
+    does not report, and os.path.isjunction only exists from 3.12)."""
+    if p.is_symlink():
+        return True
+    if sys.platform == "win32":
+        attrs = getattr(os.lstat(p), "st_file_attributes", 0)
+        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
 def _via_link(d: Path) -> bool:
     """True when the profile root or its home (``sessions`` or ``.codex-x``)
-    is itself a symlink, i.e. this spelling is an alias of another one."""
+    is itself a symlink or junction, i.e. this spelling is an alias."""
     try:
-        return d.is_symlink() or d.parent.is_symlink()
+        return _is_link(d) or _is_link(d.parent)
     except OSError:
         return False
 
 
-def _unique_dirs(dirs: list[Path]) -> list[Path]:
+def _names_profile(d: Path, prefix: str | None) -> bool:
+    """Whether this spelling's home is a profile name (.codex, .codex-boat),
+    the part the profile label is read from."""
+    if prefix is None:
+        return False
+    home = d.parent.name
+    return home == prefix or home.startswith(prefix + "-")
+
+
+def _unique_dirs(dirs: list[Path], prefix: str | None = None) -> list[Path]:
     """The existing directories in `dirs`, one per resolved path, so a profile
-    reached through a symlink is read once. The spelling kept is the first
-    one that is not an alias, so the stored origin (and the profile name read
-    from it) is the real directory's: ~/.codex-boat, not ~/.codex-alias."""
+    reached through a symlink is read once.
+
+    The spelling kept decides the stored origin, and so the profile label
+    read from it. Preferred, in order: one whose home is a profile name
+    (`prefix`, e.g. ".codex"), so ~/.codex-boat beats the /data/codex-boat
+    it links to; then one that is not an alias, so ~/.codex-boat beats
+    ~/.codex-alias; then the first seen."""
+    def rank(d: Path) -> tuple[bool, bool]:
+        return (_names_profile(d, prefix), not _via_link(d))
+
     chosen: dict[Path, Path] = {}
     for d in dirs:
         if not d.is_dir():
@@ -334,9 +364,7 @@ def _unique_dirs(dirs: list[Path]) -> list[Path]:
             key = d.resolve()
         except OSError:
             key = d
-        if key not in chosen:
-            chosen[key] = d
-        elif _via_link(chosen[key]) and not _via_link(d):
+        if key not in chosen or rank(d) > rank(chosen[key]):
             chosen[key] = d
     return list(chosen.values())
 
@@ -364,7 +392,7 @@ def claude_profile_dirs(_users_dir: Path | None = None) -> list[Path]:
             dirs.append(Path(config_dir).expanduser() / "projects")
     for home in wsl_windows_homes(_users_dir, marker=CLAUDE_PROFILE_MARKER):
         dirs += _claude_profiles_in(home)
-    return _unique_dirs(dirs)
+    return _unique_dirs(dirs, prefix=".claude")
 
 
 def strict_path() -> Path:
@@ -528,13 +556,15 @@ def codex_session_dirs(_users_dir: Path | None = None) -> list[Path]:
     .codex*/sessions set in the WSL Windows profile. Only existing
     directories are returned, de-duplicated by resolved path.
 
-    $AGENT_HISTORY_CODEX replaces all of it with the one directory it names.
+    $AGENT_HISTORY_CODEX replaces all of it with the directories it names
+    (os.pathsep-separated), e.g. to pick one Windows account from WSL when
+    several have Codex sessions.
 
     `_users_dir` is passed through to `wsl_windows_homes` for tests.
     """
     explicit = _env("AGENT_HISTORY_CODEX")
     if explicit:
-        return [Path(explicit).expanduser()]
+        return [Path(p).expanduser() for p in explicit.split(os.pathsep) if p.strip()]
     dirs = _profiles_in(Path.home(), CODEX_PROFILE_MARKER)
     codex_home = os.environ.get("CODEX_HOME", "").strip()
     if codex_home:
@@ -542,9 +572,12 @@ def codex_session_dirs(_users_dir: Path | None = None) -> list[Path]:
     # Select the Windows profile by the Codex marker, not the Claude one — a
     # profile that only ever ran Codex (or only a second Codex account) must
     # still be discoverable.
-    for home in wsl_windows_homes(_users_dir, marker=CODEX_PROFILE_MARKER):
+    for home in wsl_windows_homes(
+            _users_dir, marker=CODEX_PROFILE_MARKER,
+            override=("AGENT_HISTORY_CODEX",
+                      "~/.codex/sessions:/mnt/c/Users/<you>/.codex/sessions")):
         dirs += _profiles_in(home, CODEX_PROFILE_MARKER)
-    return _unique_dirs(dirs)
+    return _unique_dirs(dirs, prefix=".codex")
 
 
 def opencode_db_paths() -> list[Path]:
@@ -670,7 +703,8 @@ def wsl_enabled() -> bool:
 
 
 def wsl_windows_homes(_users_dir: Path | None = None,
-                      marker: str = ".claude/projects") -> list[Path]:
+                      marker: str = ".claude/projects",
+                      override: tuple[str, str] | None = None) -> list[Path]:
     """The Windows user profile to index from WSL, if it is unambiguous.
 
     /mnt/c/Users holds every account on the machine, and WSL cannot reliably
@@ -684,6 +718,9 @@ def wsl_windows_homes(_users_dir: Path | None = None,
     each adapter passes its own, so a profile that only ever ran one agent is
     still found by that agent's adapter. It may be a glob (".claude*/projects"),
     so a profile that only has a second Claude account still counts.
+
+    `override` is (variable, example) for an adapter that does not read
+    AGENT_HISTORY_EXTRA_DIRS, so the note names a setting that works for it.
 
     Returns an empty list on native Linux and macOS, where /mnt/c is absent.
 
@@ -711,10 +748,11 @@ def wsl_windows_homes(_users_dir: Path | None = None,
         return candidates
     if len(candidates) > 1:
         names = ", ".join(p.name for p in candidates)
+        var, example = override or ("AGENT_HISTORY_EXTRA_DIRS",
+                                    f"/mnt/c/Users/<you>/{marker}")
         print(
             f"note: several Windows profiles have transcripts ({names}); "
-            "skipping them all. Set AGENT_HISTORY_EXTRA_DIRS to the one you "
-            f"want, e.g. /mnt/c/Users/<you>/{marker}",
+            f"skipping them all. Set {var} to the one you want, e.g. {example}",
             file=sys.stderr,
         )
     return []

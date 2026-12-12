@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterator, Protocol, runtime_checkable
 
 from .. import config
@@ -24,6 +24,17 @@ _SESSION_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,127}")
 
 def _clean(pattern: re.Pattern, value: object) -> str | None:
     return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+def origin_parts(origin: str) -> tuple[str, ...]:
+    """The path segments of a stored origin, whatever OS wrote it.
+
+    A hub on Linux holds origins shipped from Windows (C:\\Users\\me\\...),
+    which PurePath there would read as one segment. A backslash means a
+    Windows spelling; anything else is read as POSIX."""
+    if "\\" in origin:
+        return PureWindowsPath(origin).parts
+    return PurePosixPath(origin).parts
 
 
 def clean_agent_id(value: object) -> str | None:

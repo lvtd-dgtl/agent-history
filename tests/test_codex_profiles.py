@@ -92,6 +92,32 @@ def test_symlinked_whole_home_is_collapsed(home):
     assert len(list(CodexAdapter().records())) == 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_symlinked_real_home_keeps_its_profile_name(home, isolated_env, monkeypatch):
+    # ~/.codex-boat is a symlink to where the data really lives, and
+    # CODEX_HOME names that real directory: the label must survive.
+    storage = isolated_env / "data/boat-storage"
+    _rollout(storage / "sessions", "boat-1", "a session whose home is a symlink")
+    (home / ".codex-boat").symlink_to(storage, target_is_directory=True)
+    monkeypatch.setenv("CODEX_HOME", str(storage))
+
+    assert config.codex_session_dirs() == [home / ".codex-boat/sessions"]
+    got = list(CodexAdapter().records())
+    assert [profile_of(r.origin) for r in got] == ["codex-boat"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="directory junctions are Windows-only")
+def test_junction_alias_is_not_preferred(home):
+    import _winapi
+
+    _rollout(home / ".codex-boat/sessions", "boat-1", "one copy of this should be read")
+    # A junction sorts before the real home and is_symlink() is False for it.
+    _winapi.CreateJunction(str(home / ".codex-boat"), str(home / ".codex-alias"))
+
+    assert config.codex_session_dirs() == [home / ".codex-boat/sessions"]
+    assert len(list(CodexAdapter().records())) == 1
+
+
 def test_lookalikes_without_sessions_are_ignored(home):
     (home / ".codex-cache").mkdir()
     (home / ".codex.json").write_text("{}")
@@ -134,6 +160,16 @@ def test_explicit_codex_override_wins(home, isolated_env, monkeypatch):
     assert set(_by_session(CodexAdapter().records())) == {"pin-1"}
 
 
+def test_explicit_codex_override_takes_a_list(home, isolated_env, monkeypatch):
+    first, second = isolated_env / "one", isolated_env / "two"
+    _rollout(first, "a-1", "a rollout from the first named root")
+    _rollout(second, "b-1", "a rollout from the second named root")
+    monkeypatch.setenv("AGENT_HISTORY_CODEX", f"{first}{os.pathsep}{second}")
+
+    assert config.codex_session_dirs() == [first, second]
+    assert set(_by_session(CodexAdapter().records())) == {"a-1", "b-1"}
+
+
 def test_windows_side_finds_every_codex_home(home, isolated_env, monkeypatch):
     users = isolated_env / "Users"
     (users / "Public").mkdir(parents=True)
@@ -148,16 +184,22 @@ def test_windows_side_finds_every_codex_home(home, isolated_env, monkeypatch):
     ]
 
 
-def test_windows_profile_with_only_a_second_account_is_found(home, isolated_env, monkeypatch):
+def test_windows_profile_with_only_a_second_account_is_found(home, isolated_env,
+                                                            monkeypatch, capsys):
     users = isolated_env / "Users"
     (users / "dana/.codex-boat/sessions").mkdir(parents=True)
     monkeypatch.delenv("AGENT_HISTORY_NO_WSL", raising=False)
 
     assert config.codex_session_dirs(_users_dir=users) == [
         users / "dana/.codex-boat/sessions"]
-    # A second candidate makes the choice ambiguous, so neither is read.
+    # A second candidate makes the choice ambiguous, so neither is read...
     (users / "erin/.codex-boat/sessions").mkdir(parents=True)
+    capsys.readouterr()
     assert config.codex_session_dirs(_users_dir=users) == []
+    # ...and the note names a setting the Codex adapter actually reads.
+    note = capsys.readouterr().err
+    assert "AGENT_HISTORY_CODEX" in note
+    assert "AGENT_HISTORY_EXTRA_DIRS" not in note
 
 
 @pytest.mark.parametrize("origin, expected", [
@@ -165,6 +207,9 @@ def test_windows_profile_with_only_a_second_account_is_found(home, isolated_env,
     ("/home/u/.codex-boat/sessions/2026/12/11/rollout-x.jsonl", "codex-boat"),
     ("/mnt/c/Users/me/.codex-boat/sessions/2026/12/11/rollout-x.jsonl", "codex-boat"),
     ("/home/u/sessions/.codex-boat/sessions/2026/01/01/rollout-x.jsonl", "codex-boat"),
+    # Shipped from a Windows machine and read on a Linux hub.
+    ("C:\\Users\\dana\\.codex-boat\\sessions\\2026\\12\\11\\rollout-x.jsonl", "codex-boat"),
+    ("C:\\Users\\dana\\.codex\\sessions\\2026\\12\\11\\rollout-x.jsonl", "codex"),
     ("/srv/work-account/sessions/2026/12/11/rollout-x.jsonl", None),
     ("/home/u/.codexrc/sessions/2026/12/11/rollout-x.jsonl", None),
     ("/tmp/custom-root/2026/12/11/rollout-x.jsonl", None),
@@ -208,3 +253,7 @@ def test_hub_hit_without_profile_gets_one_from_its_file():
     hit = search._with_profile({"agent": "codex", "profile": None,
                                 "file": "/home/u/.codex-boat/sessions/2026/r.jsonl"})
     assert hit["profile"] == "codex-boat"
+    windows = search._with_profile({
+        "agent": "codex", "profile": None,
+        "file": "C:\\Users\\dana\\.codex-boat\\sessions\\2026\\r.jsonl"})
+    assert windows["profile"] == "codex-boat"
