@@ -105,15 +105,19 @@ def _check_file_mode(path: Path, st: os.stat_result | None = None) -> None:
         raise TokenConfigError(f"{path} is not owned by the user running the server")
 
 
-Stamp = tuple[int, ...]
+Stamp = tuple
 
 
-def _stamp_of(st: os.stat_result) -> Stamp:
+def _stamp_of(st: os.stat_result, raw: bytes) -> Stamp:
     """Which file, and which version of it. Device and inode catch an atomic
     replace that keeps size and mtime; mode, owner and ctime catch a chmod or
-    chown, which leaves mtime alone."""
+    chown, which leaves mtime alone. The content hash catches an in-place
+    rewrite that keeps size and mtime, which metadata alone cannot on
+    Windows (there ``st_ctime`` is the creation time and the file keeps its
+    index) nor on a filesystem with a coarse ctime. The file is a few
+    hundred bytes, so reading it on each check is cheap."""
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
-            st.st_mode, st.st_uid)
+            st.st_mode, st.st_uid, hashlib.sha256(raw).digest())
 
 
 def _parse_entry(raw: object, where: str) -> tuple[bytes, Identity]:
@@ -222,11 +226,12 @@ class TokenStore:
         names = [i.name for _, i in entries]
         if len(set(names)) != len(names):
             raise TokenConfigError(f"{self.path}: duplicate token name")
-        return entries, _stamp_of(st)
+        return entries, _stamp_of(st, raw)
 
     def _file_stamp(self) -> Stamp | None:
         try:
-            return _stamp_of(self.path.stat())
+            with open(self.path, "rb") as fh:
+                return _stamp_of(os.fstat(fh.fileno()), fh.read())
         except FileNotFoundError:
             return None
         except OSError:

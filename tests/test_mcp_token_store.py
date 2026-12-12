@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 
 import pytest
 
@@ -84,10 +83,14 @@ def test_corrupt_file_keeps_the_last_good_set_off_hub(path):
 def test_corrupt_file_with_the_same_size_and_mtime(path):
     store = hub_store(path)
     before = path.stat()
-    time.sleep(0.05)  # past the kernel's coarse ctime tick
     path.write_bytes(b"x" * before.st_size)  # in place: same inode
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert store.authenticate(OLD) is None  # ctime moved
+    after = path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns)
+    # No metadata sleep: on Windows ctime is the creation time and never
+    # moves, so only the content tells this rewrite apart.
+    assert store.authenticate(OLD) is None
 
 
 @posix_only
