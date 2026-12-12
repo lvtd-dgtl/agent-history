@@ -74,6 +74,22 @@ they have no corresponding tags.
   **Upgrade the hub's MCP server before adding an `ingest` token**: an older
   server reads `ingest` as an invalid scope, ignores the new file, and refuses
   to start on its next restart.
+- **One validator for uploaded batches** (`wire.validate_batch`), with the
+  rules of SessionHull's gateway (`gateway/records.py` at 111b055; a parity
+  test runs both on the same cases). A gateway calls it on the raw body
+  before writing anything: a batch over 1 MiB is refused with `413`, and any
+  line that fails refuses the whole batch with `422`, naming the line. The
+  machine comes from the uploader's token, so a line claiming another one
+  refuses the batch; only transcript lines pass (no `summary` lines, job
+  records, or fact/note/job agents), so an upload can never create a note, a
+  fact or a job. The inbox reader has an `upload` mode that reads each batch
+  this way, whole or not at all (a refused batch is neither indexed nor
+  retired); its default `legacy` mode reads today's rsync batches exactly as
+  before. `ship` checks http lines against the same rules at queue time,
+  less the machine check.
+- `agent-history backup confirm-pairing`: after a restore, records that MCP
+  tokens and machine pairings were re-issued or checked, so `mcp serve` may
+  start again (see Operators).
 
 ### Changed
 - Batches are also capped at 1 MiB of encoded bytes (newlines included). A
@@ -91,6 +107,14 @@ they have no corresponding tags.
 - On a hub (`AGENT_HISTORY_HUB=1`), a token file that turns invalid, unsafe or
   unreadable revokes every token at once until a valid file is back. The hub
   MCP unit template now sets `AGENT_HISTORY_HUB=1`.
+- Embedding stays serial: one chunk at a time, in order, each stored before
+  the next. A second embedding run in the same process is refused rather
+  than interleaved, and a vector whose dimension differs from the index's
+  stops the run before it is stored (what was stored so far stays).
+- The index records its vector format (`vec0/float32/l2/v1`). An index from
+  before this opens as usual and is stamped on its first write; an index
+  recording another format is refused for writing, before any migration,
+  and `reset` clears the stamp.
 
 ### Operators
 - **Re-pairing after `backup restore`.** On a hub (`AGENT_HISTORY_HUB=1`) or
@@ -110,6 +134,15 @@ they have no corresponding tags.
   after the backup (and so are missing from the restored index) and says
   how many. Run under sudo, directories and files it creates in the inbox
   take the inbox root's owner, and directories its mode.
+- A backup's manifest now lists every file that is not a store (a hub's
+  inbox with its pending batches, notes and facts; every outbox, including
+  `outbox-<name>/`; the token file) with its size and SHA-256, and `backup
+  verify` checks them.
+- `backup restore` refuses, before writing anything, a backup that fails
+  `verify` (a damaged or altered file) and one whose stores record a vector
+  format this version does not write. It puts back missing inbox files only.
+- `backup restore` never restores the MCP token file, which would revive
+  revoked or rotated tokens; the backup keeps a copy to restore by hand.
 
 ## [0.21.1] — 2026-12-11
 
