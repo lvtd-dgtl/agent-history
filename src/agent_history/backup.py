@@ -74,6 +74,7 @@ DEFAULT_KEEP = 5            # backups made before an operation, per data home
 UPGRADE_KEEP = 2            # backups made before a new version's first write
 SPACE_MARGIN = 64 * 2**20   # free space to leave beyond the copy itself
 LOCK_TIMEOUT = 600          # seconds to wait for another backup
+PROCESSED = ".processed"   # the inbox's archive of indexed batches
 TOKEN_FILE = "mcp-tokens.json"
 OUTBOXES = ("outbox", "facts-outbox", "notes-outbox")
 
@@ -304,17 +305,17 @@ def _copy_db(src: Path, dst: Path) -> None:
 
 
 def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
-               skip: Path | None = None, chmod_existing: bool = True) -> int:
+               skip: tuple[Path, ...] = (), chmod_existing: bool = True) -> int:
     """Copy a queue directory file by file. Files can be uploaded and removed
     while this runs; those, partial (hidden or ``.part``) files and symlinks
-    are skipped, as is the directory ``skip`` (a backup root inside it).
-    Returns how many files were copied."""
+    are skipped, as are the directories in ``skip`` (a backup root inside
+    it, the ``.processed`` archive). Returns how many files were copied."""
     copied = 0
-    skip = skip.resolve() if skip else None
+    skipped = {p.resolve() for p in skip}
     for folder, dirs, files in os.walk(src):
         base = Path(folder)
         dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink()
-                         and (skip is None or (base / d).resolve() != skip))
+                         and (base / d).resolve() not in skipped)
         target = dst / base.relative_to(src)
         if chmod_existing or not target.exists():
             _private_dir(target)
@@ -346,15 +347,40 @@ def _listing(work: Path, names: list[str]) -> dict[str, dict]:
     return out
 
 
-def _tree_bytes(path: Path) -> int:
+def _tree_bytes(path: Path, skip: tuple[Path, ...] = ()) -> int:
     total = 0
-    for folder, _dirs, files in os.walk(path):
+    skipped = {p.resolve() for p in skip}
+    for folder, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if (Path(folder) / d).resolve() not in skipped]
         for name in files:
             try:
                 total += (Path(folder) / name).stat().st_size
             except OSError:
                 continue
     return total
+
+
+def _processed_listing(inbox: Path) -> dict:
+    """The inbox's ``.processed`` archive by name: file count, byte total
+    and every file's path relative to ``.processed`` (no hashing: it can
+    hold tens of thousands of files). A restore uses the names to find
+    batches that arrived after the backup."""
+    archive = inbox / PROCESSED
+    names, total = [], 0
+    if archive.is_dir() and not archive.is_symlink():
+        for folder, dirs, files in os.walk(archive):
+            base = Path(folder)
+            dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink())
+            for name in sorted(files):
+                path = base / name
+                try:
+                    if path.is_symlink():
+                        continue
+                    total += path.stat().st_size
+                except OSError:
+                    continue
+                names.append(path.relative_to(archive).as_posix())
+    return {"files": len(names), "bytes": total, "names": names}
 
 
 def _hub_inbox() -> Path | None:
@@ -390,8 +416,15 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
     size += sum(Path(str(p) + "-wal").stat().st_size for p in files
                 if Path(str(p) + "-wal").exists())
     inbox = _hub_inbox()
+    # Only a backup made by hand copies the .processed archive: it grows
+    # without bound on a hub, and an automatic backup (before an operation
+    # or a new version's first write) that ran out of space would stop the
+    # operation, ingest included. The others record it by name.
+    inbox_skip: tuple[Path, ...] = (base,)
+    if inbox and kind != "manual":
+        inbox_skip += (inbox / PROCESSED,)
     if inbox:
-        size += _tree_bytes(inbox)
+        size += _tree_bytes(inbox, skip=inbox_skip)
     free = shutil.disk_usage(base).free
     if free < size + SPACE_MARGIN:
         raise BackupError(
@@ -437,9 +470,13 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
                 _copy_tree(source, work / box)
                 extras.append(box)
 
+        processed = None
         if inbox:
-            # Pending batches, the .processed archive, notes/ and facts/.
-            _copy_tree(inbox, work / INBOX, skip=base)
+            # Pending batches, notes/ and facts/, and (manual backups only)
+            # the .processed archive.
+            processed = _processed_listing(inbox)
+            processed["copied"] = kind == "manual"
+            _copy_tree(inbox, work / INBOX, skip=inbox_skip)
             extras.append(INBOX)
         contents = _listing(work, extras)  # every file that is not a store
         manifest = {
@@ -452,6 +489,7 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
             "token_path": str(token) if TOKEN_FILE in extras else None,
             "contents": contents,
             "inbox": str(inbox) if inbox else None,
+            "processed": processed,
             "identity": [TOKEN_FILE] if TOKEN_FILE in extras else [],
             # The version that wrote this data (the stamp at backup time), so
             # a restore can put it back and the next newer write backs up again.

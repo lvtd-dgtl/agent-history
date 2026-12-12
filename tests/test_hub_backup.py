@@ -281,3 +281,54 @@ def test_a_restore_blocks_stdio_serving_on_a_hub(hub, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "error: restored from a backup" in err
     assert "stdio needs" not in err
+
+
+# ------------------------------------------- review fixes: .processed, restore
+
+def test_an_automatic_backup_lists_processed_without_copying_it(hub, fake_embed):
+    seed_hub(hub, fake_embed)
+    archive = hub / ".processed" / "laptop"
+    (archive / "old-1.jsonl").write_text("x" * 100)
+    (archive / "notes").mkdir()
+    (archive / "notes" / "n0.jsonl").write_text("{}\n")
+    for kind in ("operation", "upgrade"):
+        made = backup.snapshot("before something", kind=kind)
+        assert not (made / "inbox" / ".processed").exists(), kind
+        manifest = backup.read_manifest(made)
+        assert not any(rel.startswith("inbox/.processed/") for rel in manifest["contents"])
+        assert "inbox/laptop/b2.jsonl" in manifest["contents"], "pending batches still copied"
+        listed = manifest["processed"]
+        assert sorted(listed["names"]) == ["laptop/b1.jsonl", "laptop/notes/n0.jsonl",
+                                           "laptop/old-1.jsonl"]
+        assert listed["files"] == 3 and listed["copied"] is False
+        assert listed["bytes"] == sum(p.stat().st_size for p in
+                                      (hub / ".processed").rglob("*") if p.is_file())
+        assert backup.verify(made) == []
+
+
+def test_an_automatic_backup_does_not_count_processed_against_free_space(
+        hub, fake_embed, monkeypatch):
+    seed_hub(hub, fake_embed)
+    (hub / ".processed" / "laptop" / "big.jsonl").write_bytes(b"x" * (8 * 2**20))
+    stores = backup.stores()
+    wal = [p.with_name(p.name + "-wal") for p in stores]
+    need = (backup._tree_bytes(hub) + sum(p.stat().st_size for p in stores)
+            + sum(w.stat().st_size for w in wal if w.exists()))
+
+    class Usage:
+        free = need + backup.SPACE_MARGIN - 4 * 2**20  # short only if .processed counts
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", lambda _path: Usage)
+    assert backup.snapshot("before reindex", kind="operation")
+    with pytest.raises(backup.BackupError, match="free space"):
+        backup.snapshot("by hand", kind="manual")
+
+
+def test_a_manual_backup_still_copies_processed(hub, fake_embed):
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    assert (made / "inbox" / ".processed" / "laptop" / "b1.jsonl").is_file()
+    manifest = backup.read_manifest(made)
+    assert "inbox/.processed/laptop/b1.jsonl" in manifest["contents"]
+    assert manifest["processed"]["names"] == ["laptop/b1.jsonl"]
+    assert manifest["processed"]["copied"] is True
