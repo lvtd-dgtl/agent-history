@@ -273,6 +273,16 @@ def _run() -> int:
     print(f"Adapters: {', '.join(a.name for a in active)}")
 
     db, _dimension = store.open_for_write()
+    # Closed here, not left to the garbage collector: the connection sits in
+    # a reference cycle (its statement cache), and Windows cannot replace or
+    # delete index.db while any handle is open (a restore in this process).
+    try:
+        return _index_into(db, active)
+    finally:
+        db.close()
+
+
+def _index_into(db, active: list) -> int:
     seen = store.existing_hashes(db)
     print(f"Already indexed: {len(seen)} chunk(s)")
 

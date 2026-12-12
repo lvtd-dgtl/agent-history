@@ -25,34 +25,37 @@ def rows_for(target: str, *, around: str | None = None,
     """Chunks of the conversation `target` belongs to, oldest first."""
     limit = max(1, limit)  # limit=0 would make rows[-limit:] return everything
     db = store.open_for_read(check_model=False)  # show never embeds
-    uid = sessions.resolve_session(db, target)
-    if uid:
-        rows = store.session_rows(db, session_uid=uid)
-    else:
-        # An origin path, or an id this index cannot pin to one session
-        # (a pseudo id shared by several files): match it as stored.
-        rows = store.session_rows(db, origin=target, session_id=target)
-    if not rows:
-        return []
-    rows = _window(rows, around, limit, stamp=lambda row: row[4])
-    return [
-        {
-            "agent": agent,
-            "file": origin,
-            "session_id": session_id,
-            "session_uid": session_uid,
-            "cwd": cwd,
-            "timestamp": timestamp,
-            "role": role,
-            "text": text,
-            "machine": machine or config.machine_id(),
-            "agent_id": agent_id,
-            "agent_type": agent_type,
-            "sidechain": bool(sidechain),
-        }
-        for (agent, origin, session_id, cwd, timestamp, role, text,
-             machine, session_uid, agent_id, agent_type, sidechain) in rows
-    ]
+    try:
+        uid = sessions.resolve_session(db, target)
+        if uid:
+            rows = store.session_rows(db, session_uid=uid)
+        else:
+            # An origin path, or an id this index cannot pin to one session
+            # (a pseudo id shared by several files): match it as stored.
+            rows = store.session_rows(db, origin=target, session_id=target)
+        if not rows:
+            return []
+        rows = _window(rows, around, limit, stamp=lambda row: row[4])
+        return [
+            {
+                "agent": agent,
+                "file": origin,
+                "session_id": session_id,
+                "session_uid": session_uid,
+                "cwd": cwd,
+                "timestamp": timestamp,
+                "role": role,
+                "text": text,
+                "machine": machine or config.machine_id(),
+                "agent_id": agent_id,
+                "agent_type": agent_type,
+                "sidechain": bool(sidechain),
+            }
+            for (agent, origin, session_id, cwd, timestamp, role, text,
+                 machine, session_uid, agent_id, agent_type, sidechain) in rows
+        ]
+    finally:
+        db.close()
 
 
 def _window(rows: list, around: str | None, limit: int, *, stamp) -> list:

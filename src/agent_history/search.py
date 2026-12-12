@@ -107,35 +107,38 @@ def search_rows(
     agent = ",".join(sorted(agents - {facts.AGENT})) or None
 
     db = store.open_for_read(check_model=(mode != "text"))
-    narrowing = {"cwd": cwd, "agent": agent, "machine": machine,
-                 "exclude_machine": exclude_machine, "window": window,
-                 "filters": filters}
-    fetch = _fetcher(db, query, mode, narrowing)
-    reweigh = recency is not None and sort == "relevance"
-    anchor = window.until if window.until is not None else time.time()
-    # A recent hit must be fetched before the half-life can lift it.
-    pool = max(k * 4, 40) if reweigh else k
+    try:
+        narrowing = {"cwd": cwd, "agent": agent, "machine": machine,
+                     "exclude_machine": exclude_machine, "window": window,
+                     "filters": filters}
+        fetch = _fetcher(db, query, mode, narrowing)
+        reweigh = recency is not None and sort == "relevance"
+        anchor = window.until if window.until is not None else time.time()
+        # A recent hit must be fetched before the half-life can lift it.
+        pool = max(k * 4, 40) if reweigh else k
 
-    while True:
-        rows = fetch(pool)
-        ranked = _order([_as_dict(row) for row in rows], "relevance")
-        if reweigh:
-            ranked = apply_recency(ranked, recency, anchor)
-        if not per_session:
-            break
-        ranked = cap_per_session(ranked, per_session)
-        # The cap is chosen in relevance order and refilled from deeper
-        # candidates only when it removed something, so a cap that never
-        # binds returns exactly the uncapped list.
-        if len(ranked) >= k or len(rows) < pool or pool >= _POOL_MAX:
-            break
-        pool = min(pool * 4, _POOL_MAX)
+        while True:
+            rows = fetch(pool)
+            ranked = _order([_as_dict(row) for row in rows], "relevance")
+            if reweigh:
+                ranked = apply_recency(ranked, recency, anchor)
+            if not per_session:
+                break
+            ranked = cap_per_session(ranked, per_session)
+            # The cap is chosen in relevance order and refilled from deeper
+            # candidates only when it removed something, so a cap that never
+            # binds returns exactly the uncapped list.
+            if len(ranked) >= k or len(rows) < pool or pool >= _POOL_MAX:
+                break
+            pool = min(pool * 4, _POOL_MAX)
 
-    results = ranked[:k]
-    if sort != "relevance":
-        results = _order(results, sort)
-    # Facts ride above the k transcript hits rather than taking their places.
-    return fact_hits + results
+        results = ranked[:k]
+        if sort != "relevance":
+            results = _order(results, sort)
+        # Facts ride above the k transcript hits rather than taking their places.
+        return fact_hits + results
+    finally:
+        db.close()
 
 
 # How deep a per-session cap may look for more conversations: sqlite-vec's

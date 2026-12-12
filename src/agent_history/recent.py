@@ -23,28 +23,31 @@ def recent(*, limit: int = 20, cwd: str | None = None,
     """The `limit` most recently active sessions, newest first."""
     limit = max(1, limit)
     db = store.open_for_read(check_model=False)  # listing never embeds
-    summaries = store.session_summaries(
-        db, cwd=cwd, agent=agent, include_pseudo=include_pseudo)
-    # Adapters store a mix of UTC-suffixed and local-naive timestamps, so
-    # order by the normalised instant, not the string (same rule as search).
-    summaries.sort(key=lambda row: search._instant(row[3] or ""), reverse=True)
-    summaries = summaries[:limit]
+    try:
+        summaries = store.session_summaries(
+            db, cwd=cwd, agent=agent, include_pseudo=include_pseudo)
+        # Adapters store a mix of UTC-suffixed and local-naive timestamps, so
+        # order by the normalised instant, not the string (same rule as search).
+        summaries.sort(key=lambda row: search._instant(row[3] or ""), reverse=True)
+        summaries = summaries[:limit]
 
-    prompts = store.first_prompts(
-        db, [row[1] for row in summaries], include_pseudo=include_pseudo)
-    return [
-        {
-            "last_active": timestamp,
-            "agent": agent_name,
-            "machine": machine,
-            "session_id": session_id,
-            "cwd": session_cwd,
-            "profile": profiles.profile_of(agent_name, origin),
-            "first_prompt": prompts.get(session_id),
-        }
-        for agent_name, session_id, session_cwd, timestamp, machine, origin
-        in summaries
-    ]
+        prompts = store.first_prompts(
+            db, [row[1] for row in summaries], include_pseudo=include_pseudo)
+        return [
+            {
+                "last_active": timestamp,
+                "agent": agent_name,
+                "machine": machine,
+                "session_id": session_id,
+                "cwd": session_cwd,
+                "profile": profiles.profile_of(agent_name, origin),
+                "first_prompt": prompts.get(session_id),
+            }
+            for agent_name, session_id, session_cwd, timestamp, machine, origin
+            in summaries
+        ]
+    finally:
+        db.close()
 
 
 def run(*, limit: int = 20, cwd: str | None = None, agent: str | None = None,
