@@ -296,6 +296,31 @@ def destinations() -> list[Destination]:
     return out
 
 
+@dataclasses.dataclass(frozen=True)
+class ReadHub:
+    """The http hub that ``search`` and ``show`` read from: the default
+    destination's URL and Host, with its own read token (the ingest token in
+    AGENT_HISTORY_HUB_TOKEN_FILE is refused on read routes, and the other way
+    round). Only the path of the token file is held here."""
+    url: str
+    token_file: str
+    host: str | None = None
+
+
+def read_hub() -> ReadHub | None:
+    """The http hub to read from, when ``AGENT_HISTORY_HUB_URL`` and
+    ``AGENT_HISTORY_HUB_READ_TOKEN_FILE`` are both set (optional
+    ``AGENT_HISTORY_HUB_HOST``). Named destinations (``..._URL_<NAME>``) are
+    for shipping only. When this is set it wins over AGENT_HISTORY_REMOTE
+    (ssh) for reading; shipping is unaffected."""
+    url = (_env(_URL_PREFIX, "") or "").strip()
+    token = (_env("AGENT_HISTORY_HUB_READ_TOKEN_FILE", "") or "").strip()
+    if not url or not token:
+        return None
+    host = (_env("AGENT_HISTORY_HUB_HOST", "") or "").strip() or None
+    return ReadHub(url, token, host)
+
+
 def ship_policy_path() -> Path | None:
     """The ship policy file from AGENT_HISTORY_SHIP_POLICY, if set."""
     raw = (_env("AGENT_HISTORY_SHIP_POLICY", "") or "").strip()

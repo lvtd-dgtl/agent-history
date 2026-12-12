@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import sys
 
-from . import config, remote, search, sessions, store
+from . import config, hub_http, remote, search, sessions, store
 
 PER_CHUNK_CHARS = 2000
 
@@ -34,18 +34,7 @@ def rows_for(target: str, *, around: str | None = None,
         rows = store.session_rows(db, origin=target, session_id=target)
     if not rows:
         return []
-
-    if around and len(rows) > limit:
-        # Centre the window on the chunk nearest the given timestamp.
-        centre = max(
-            range(len(rows)),
-            key=lambda i: _prefix_len(rows[i][4] or "", around),
-        )
-        start = max(0, min(centre - limit // 2, len(rows) - limit))
-        rows = rows[start:start + limit]
-    elif len(rows) > limit:
-        rows = rows[-limit:]  # the end of a conversation is usually the point
-
+    rows = _window(rows, around, limit, stamp=lambda row: row[4])
     return [
         {
             "agent": agent,
@@ -66,18 +55,48 @@ def rows_for(target: str, *, around: str | None = None,
     ]
 
 
+def _window(rows: list, around: str | None, limit: int, *, stamp) -> list:
+    """At most ``limit`` rows: centred on the one nearest ``around``, else the
+    last ones. ``stamp`` reads a row's timestamp."""
+    limit = max(1, limit)
+    if around and len(rows) > limit:
+        # Centre the window on the chunk nearest the given timestamp.
+        centre = max(
+            range(len(rows)),
+            key=lambda i: _prefix_len(stamp(rows[i]) or "", around),
+        )
+        start = max(0, min(centre - limit // 2, len(rows) - limit))
+        return rows[start:start + limit]
+    if len(rows) > limit:
+        return rows[-limit:]  # the end of a conversation is usually the point
+    return rows
+
+
+def hub_rows(target: str, *, around: str | None = None,
+             limit: int = 40) -> list[dict]:
+    """The conversation ``target`` names, from the http hub, windowed here
+    as ``rows_for`` windows a local one. Raises remote.RemoteError."""
+    rows = [{**search._HUB_DEFAULTS, **row} for row in hub_http.show(target)]
+    for row in rows:
+        row.pop("distance", None)
+    return _window(rows, around, limit, stamp=lambda row: row.get("timestamp"))
+
+
 def run(target: str, *, around: str | None = None, limit: int = 40,
         as_json: bool = False, where: str | None = None,
         tenant: str | None = None) -> int:
     """``where`` is None (local first, then the hub), "local", or "hub"."""
-    configured = config.remote_url()
+    configured = remote.transport()
     if where == "hub" and not configured:
-        print("error: --hub needs AGENT_HISTORY_REMOTE=ssh://user@host",
-              file=sys.stderr)
+        print(f"error: --hub needs {remote.NEEDS}", file=sys.stderr)
         return 1
     if tenant and (not configured or where == "local"):
         print("error: --tenant selects an index on a hub; set "
               "AGENT_HISTORY_REMOTE", file=sys.stderr)
+        return 1
+    if tenant and configured == "http":
+        print("error: --tenant is not supported by the http hub "
+              "(AGENT_HISTORY_HUB_URL): it serves one index", file=sys.stderr)
         return 1
     rows: list[dict] = []
     if where == "local" or not configured or (
@@ -85,8 +104,14 @@ def run(target: str, *, around: str | None = None, limit: int = 40,
         rows = rows_for(target, around=around, limit=limit)
     if not rows and configured and where != "local":
         # A hit from another machine is not in the local index; the hub has it.
-        return remote.passthrough(remote.show_args(
-            target, around=around, limit=limit, as_json=as_json, tenant=tenant))
+        if configured == "ssh":
+            return remote.passthrough(remote.show_args(
+                target, around=around, limit=limit, as_json=as_json, tenant=tenant))
+        try:
+            rows = hub_rows(target, around=around, limit=limit)
+        except remote.RemoteError as exc:
+            print(f"error: hub show failed: {exc}", file=sys.stderr)
+            return 1
     return render(target, rows, as_json=as_json)
 
 

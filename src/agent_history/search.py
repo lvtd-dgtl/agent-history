@@ -10,8 +10,9 @@ Three modes:
 - text: full-text only. Needs no Ollama, so it also serves as the fallback
   when the embedding endpoint is down.
 
-With `AGENT_HISTORY_REMOTE` set, results can also come from a hub: merged with
-the local ones when both exist, or hub-only when there is no local index.
+With a hub configured (`AGENT_HISTORY_REMOTE` over ssh, or an http hub with a
+read token: see ``remote.transport``), results can also come from it: merged
+with the local ones when both exist, or hub-only when there is no local index.
 
 The time axis (all opt-in; default ranking is unchanged):
 
@@ -32,7 +33,8 @@ from collections import Counter
 
 import time
 
-from . import config, embed, facts, profiles, remote, store, supersede, timeaxis
+from . import (config, embed, facts, hub_http, profiles, remote, store,
+               supersede, timeaxis)
 
 PREVIEW_CHARS = 600
 JSON_PREVIEW_CHARS = 500
@@ -326,6 +328,10 @@ def run(
         print("error: --tenant selects an index on a hub; set "
               "AGENT_HISTORY_REMOTE", file=sys.stderr)
         return 1
+    if tenant and remote.transport() == "http":
+        print("error: --tenant is not supported by the http hub "
+              "(AGENT_HISTORY_HUB_URL): it serves one index", file=sys.stderr)
+        return 1
     agent = ",".join(sorted(store.agent_set(agent))) or None  # "," names none
     options = dict(k=k, cwd=cwd, agent=agent, machine=machine,
                    exclude_machine=exclude_machine, mode=mode, sort=sort,
@@ -334,11 +340,11 @@ def run(
                    min_chars=min_chars, per_session=per_session)
 
     if side == "hub":
-        if len(store.agent_set(agent)) < 2:
+        if remote.transport() == "ssh" and len(store.agent_set(agent)) < 2:
             return remote.passthrough(remote.search_args(
                 query, full=full, as_json=as_json, tenant=tenant, **options))
-        # An agent list is asked one agent at a time (see _hub_results), so
-        # the hub's answers are merged and printed here.
+        # An agent list is asked one agent at a time (see _hub_results), and
+        # the http hub answers rows, so the answers are printed here.
         try:
             hub = _hub_results(query, full=full, tenant=tenant, **options)
         except remote.RemoteError as exc:
@@ -375,10 +381,9 @@ def emit(results: list[dict], *, full: bool, as_json: bool) -> int:
 def _side(where: str | None, machine: str | None) -> str | None:
     """Which indexes to ask: "local", "hub", or "both". None means an error
     was already printed."""
-    configured = config.remote_url()
+    configured = remote.transport()
     if where == "hub" and not configured:
-        print("error: --hub needs AGENT_HISTORY_REMOTE=ssh://user@host",
-              file=sys.stderr)
+        print(f"error: --hub needs {remote.NEEDS}", file=sys.stderr)
         return None
     if where == "local" or not configured:
         return "local"
@@ -422,13 +427,93 @@ def _hub_results(query: str, *, agent: str | None, k: int, sort: str,
     by rank. Raises remote.RemoteError.
     """
     agents = sorted(store.agent_set(agent)) or [None]
-    lists = [[_with_profile({**_HUB_DEFAULTS, **row}) for row in remote.query_json(
-                 remote.search_args(query, agent=name, k=k, sort=sort,
-                                    per_session=per_session, as_json=True, **options))]
+    if remote.transport() == "http":
+        _note_http_limits(k=k, mode=options.get("mode", "hybrid"))
+        fetch = _http_hub_rows
+    else:
+        def fetch(query, **kw):
+            return remote.query_json(remote.search_args(query, as_json=True, **kw))
+    lists = [[_with_profile({**_HUB_DEFAULTS, **row}) for row in fetch(
+                 query, agent=name, k=k, sort=sort, per_session=per_session,
+                 **options)]
              for name in agents]
     if len(lists) == 1:
         return lists[0]
     return fuse(lists, sort=sort, k=k, per_session=per_session)
+
+
+def _note_http_limits(*, k: int, mode: str) -> None:
+    """Say, once per search, which options the http hub cannot honour."""
+    if mode != "hybrid":
+        print(f"note: the http hub searches in hybrid mode; --mode {mode} "
+              "applies to local results only", file=sys.stderr)
+    if k > hub_http.SEARCH_K_MAX:
+        print(f"note: the http hub returns at most {hub_http.SEARCH_K_MAX} "
+              "results per agent", file=sys.stderr)
+
+
+def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
+                   per_session: int | None, cwd: str | None = None,
+                   machine: str | None = None,
+                   exclude_machine: list[str] | None = None,
+                   window: timeaxis.Window | None = None,
+                   recency: float | None = None, roles: list[str] | None = None,
+                   exclude_agent: list[str] | None = None,
+                   subagents: str = "include", min_chars: int = 0,
+                   tenant: str | None = None, mode: str = "hybrid",
+                   full: bool = False) -> list[dict]:
+    """One agent's hub rows over http, narrowed here to match what the ssh
+    path's ``search`` would have returned.
+
+    The contract takes ``machine``, ``agent`` and ``project`` (``--cwd``).
+    The rest is applied to the rows it returns: excluded machines and agents,
+    roles, subagents, the length floor, the time window, recency, the
+    per-session cap and newest-first order. When any of those can drop rows
+    the hub is asked for its maximum, so the k kept are the best it has.
+    ``mode`` cannot be applied (``_note_http_limits`` says so); ``full`` needs
+    nothing, as the hub always sends whole chunks. Raises remote.RemoteError.
+    """
+    if tenant:
+        raise remote.RemoteError("the http hub has no tenants")
+    window = window or timeaxis.Window()
+    filters = make_filters(roles=roles, exclude_agent=exclude_agent,
+                           subagents=subagents, min_chars=min_chars)
+    skip = set(exclude_machine or ())
+    narrowing = bool(filters or skip or window or per_session
+                     or recency is not None)
+    rows = hub_http.search(query, k=hub_http.SEARCH_K_MAX if narrowing else k,
+                           machine=machine, agent=agent, project=cwd)
+    rows = [{**_HUB_DEFAULTS, **row} for row in rows]
+    if skip:
+        rows = [r for r in rows if r.get("machine") not in skip]
+    # Facts are what the hub held at its end of the window it was not told
+    # about, and a "newest" listing never leads with them: drop them then.
+    hub_facts = ([r for r in rows if r.get("role") == facts.ROLE]
+                 if sort == "relevance" and not window else [])
+    hub_facts = [r for r in hub_facts
+                 if not filters.exclude_agents & {facts.AGENT}
+                 and (not filters.roles or facts.ROLE in filters.roles)
+                 and filters.subagents != "only"]
+    rows = [r for r in rows if r.get("role") != facts.ROLE
+            and window.contains(r.get("timestamp"))
+            and filters.keep(_as_tuple(r))]
+    if recency is not None and sort == "relevance":
+        anchor = window.until if window.until is not None else time.time()
+        rows = apply_recency(rows, recency, anchor)
+    if per_session:
+        rows = cap_per_session(rows, per_session)
+    rows = rows[:k]
+    if sort != "relevance":
+        rows = _order(rows, sort)
+    return hub_facts[:k] + rows
+
+
+def _as_tuple(row: dict) -> tuple:
+    """A result dict in store row order, for ``store.Filters.keep``."""
+    return (row.get("agent"), row.get("file"), row.get("session_id"),
+            row.get("cwd"), row.get("timestamp"), row.get("role"),
+            row.get("text"), row.get("machine"), row.get("session_uid"),
+            row.get("agent_id"), row.get("agent_type"), row.get("sidechain"))
 
 
 def _with_profile(result: dict) -> dict:

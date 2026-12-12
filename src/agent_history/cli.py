@@ -7,7 +7,7 @@ import json
 import sys
 
 from . import (__version__, adapters, config, coverage, embed, index, inject,
-               recent, scrub, search, ship, show, store, sync, timeaxis, trigger,
+               recent, remote, scrub, search, ship, show, store, sync, timeaxis, trigger,
                viewer)
 
 COMMANDS = {"index", "reindex", "reembed", "search", "sources", "doctor",
@@ -484,12 +484,12 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def _add_where(parser: argparse.ArgumentParser) -> None:
-    """--local / --hub: pin a command to one side when AGENT_HISTORY_REMOTE is set."""
+    """--local / --hub: pin a command to one side when a hub is configured."""
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--local", dest="where", action="store_const",
                        const="local", help="only this machine's index")
     group.add_argument("--hub", dest="where", action="store_const",
-                       const="hub", help="only the hub (AGENT_HISTORY_REMOTE)")
+                       const="hub", help="only the hub (AGENT_HISTORY_HUB_URL or AGENT_HISTORY_REMOTE)")
 
 
 def _add_filters(parser: argparse.ArgumentParser) -> None:
@@ -898,8 +898,8 @@ def _cmd_doctor() -> int:
                   "none (ssh ships everything; http destinations ship nothing)"))
         except ship.policy_mod.PolicyError as exc:
             print(f"ship policy: INVALID — {exc}")
-    if config.remote_url():
-        print(f"search hub: {config.remote_url()}")
+    if remote.describe():
+        print(f"search hub: {remote.describe()}")
 
     ok, detail = embed.reachable()
     print(f"ollama up:  {'yes' if ok else 'NO'} ({detail})")

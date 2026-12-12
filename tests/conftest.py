@@ -74,6 +74,7 @@ def isolated_env(tmp_path, monkeypatch):
     import os
     for name in list(os.environ):
         if name.startswith(("AGENT_HISTORY_HUB_URL", "AGENT_HISTORY_HUB_TOKEN_FILE",
+                            "AGENT_HISTORY_HUB_READ",
                             "AGENT_HISTORY_HUB_HOST", "AGENT_HISTORY_SHIP_",
                             "CLAUDE_HISTORY_HUB_", "CLAUDE_HISTORY_SHIP_")):
             monkeypatch.delenv(name, raising=False)

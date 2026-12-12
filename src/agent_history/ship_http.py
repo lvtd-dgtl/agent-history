@@ -16,8 +16,8 @@ knowledge. Its rules, which this client follows exactly:
   reply lost after the hub wrote the batch is settled by the next attempt's
   ``duplicate`` receipt.
 
-Only ``post_batch`` touches the network; tests run it against a local fake
-server.
+Only ``request`` touches the network (``post_batch`` here, and the read
+routes in ``hub_http``); tests run it against a local fake server.
 """
 from __future__ import annotations
 
@@ -129,39 +129,59 @@ def post_batch(dest: config.Destination, body: bytes,
     (nothing sent); a network failure is a Reply with ``status`` None."""
     ep = endpoint(dest.target, dest.host)
     token = read_token(dest.token_file or "")
-    if ep.scheme == "https":
-        conn = http.client.HTTPSConnection(
-            ep.host, ep.port, timeout=timeout, context=ssl.create_default_context())
-    else:
-        conn = http.client.HTTPConnection(ep.host, ep.port, timeout=timeout)
-    try:
-        conn.putrequest("POST", f"{ep.path}/v1/batches", skip_host=True,
-                        skip_accept_encoding=True)
-        conn.putheader("Host", ep.host_header)
-        conn.putheader("Authorization", f"Bearer {token}")
-        conn.putheader("Content-Type", "application/x-ndjson")
-        conn.putheader("Content-Length", str(len(body)))
-        conn.putheader("Idempotency-Key", body_sha256(body))
-        conn.putheader("User-Agent", f"agent-history/{__version__}")
-        conn.endheaders(body)
-        resp = conn.getresponse()
-        raw = resp.read(MAX_REPLY)
-        status = resp.status
-    except (OSError, http.client.HTTPException) as exc:
-        # Type only: an exception's text is not ours to vouch for.
-        return Reply(None, error=type(exc).__name__)
-    finally:
-        conn.close()
+    status, raw, error = request(
+        ep, token, "/v1/batches", body,
+        {"Content-Type": "application/x-ndjson",
+         "Idempotency-Key": body_sha256(body)},
+        timeout=timeout, max_reply=MAX_REPLY)
+    if status is None:
+        return Reply(None, error=error)
     parsed = None
     try:
         value = json.loads(raw.decode("utf-8")) if raw else None
         parsed = value if isinstance(value, dict) else None
     except (UnicodeError, ValueError):
         pass
-    return Reply(status, parsed, _error_code(parsed))
+    return Reply(status, parsed, error_code(parsed))
 
 
-def _error_code(body: dict | None) -> str:
+def request(ep: Endpoint, token: str, route: str, body: bytes,
+            headers: dict[str, str], *, timeout: float = TIMEOUT,
+            max_reply: int = MAX_REPLY) -> tuple[int | None, bytes, str]:
+    """POST ``body`` to ``route`` under the endpoint, following the manager's
+    rules (exact Host, bearer token, no Origin, no proxy). Returns
+    ``(status, raw reply, error)``; ``status`` is None when no HTTP reply
+    came back, and ``error`` then names only the exception type. ``route``
+    is fixed by the caller: nothing a user typed goes into the URL."""
+    if ep.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            ep.host, ep.port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(ep.host, ep.port, timeout=timeout)
+    try:
+        conn.putrequest("POST", f"{ep.path}{route}", skip_host=True,
+                        skip_accept_encoding=True)
+        conn.putheader("Host", ep.host_header)
+        conn.putheader("Authorization", f"Bearer {token}")
+        for name, value in headers.items():
+            conn.putheader(name, value)
+        conn.putheader("Content-Length", str(len(body)))
+        conn.putheader("User-Agent", f"agent-history/{__version__}")
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        raw = resp.read(max_reply + 1)
+        status = resp.status
+    except (OSError, http.client.HTTPException) as exc:
+        # Type only: an exception's text is not ours to vouch for.
+        return None, b"", type(exc).__name__
+    finally:
+        conn.close()
+    if len(raw) > max_reply:
+        return status, b"", "reply_too_large"
+    return status, raw, ""
+
+
+def error_code(body: dict | None) -> str:
     """The hub's error code, kept only in a safe shape for logs."""
     if not body:
         return ""
