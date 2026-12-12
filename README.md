@@ -882,13 +882,16 @@ Both keys are required and no other is accepted, so a typo cannot widen it;
 `"*"` in a list allows everything in it. A record ships when its agent is
 listed and its project is: the project is the record's `cwd` (or, with no
 `cwd`, its `origin` path), normalised (`\` as `/`, no repeated or trailing
-`/`, no `.` segments, Windows drives case-insensitive, and **this account's
-own home** as `~`). `~` is never another user's home: on a shared machine
+`/`, no `.` segments, Unicode NFC, Windows drives case-insensitive, a
+`\\server\share` network path never equal to `/server/share`, and **this
+account's own home** as `~`). `~` is never another user's home: on a shared machine
 `~/repos/app` does not allow `/home/<someone-else>/repos/app` (list that
 path in full if you mean it). A path with a `..` segment is never allowed,
 and a listed project cannot contain one. A listed project allows its own
 directory and everything under it, segment by segment, never a sibling that
-shares a prefix (`~/repos/app` does not allow `~/repos/app2`). The policy is
+shares a prefix (`~/repos/app` does not allow `~/repos/app2`). Matching
+reads the path as recorded and does not follow symlinks: a link inside an
+allowed project that points at a private directory is allowed with it. The policy is
 applied to the `--dry-run` preview, to `--backfill-from-index`, to `sync`
 (the rsync destination's policy), when records are queued, and again to
 every batch already waiting before it is sent: a project removed from the

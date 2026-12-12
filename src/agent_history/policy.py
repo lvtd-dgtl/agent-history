@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,10 +52,15 @@ class PolicyError(ValueError):
 
 
 def _clean(path: str) -> str:
-    """Separators as ``/``, no repeated or trailing ``/``, no ``.`` segments,
-    a drive path case-folded. ``..`` is kept (and then refused)."""
-    out = path.replace("\\", "/")
+    """Unicode NFC, separators as ``/``, no repeated or trailing ``/``, no
+    ``.`` segments, a drive path case-folded. A Windows network path keeps
+    its leading ``//`` (so ``\\\\server\\share`` never equals ``/server/share``).
+    ``..`` is kept (and then refused)."""
+    out = unicodedata.normalize("NFC", path).replace("\\", "/")
+    unc = out.startswith("//") and not out.startswith("///")
     out = re.sub(r"/{2,}", "/", out)
+    if unc:
+        out = "/" + out
     parts = out.split("/")
     if "." in parts:
         out = "/".join(p for p in parts if p != ".") or "/"
@@ -82,9 +88,14 @@ def normalise(path: str | None, homes: tuple[str, ...] | None = None) -> str:
     if not path:
         return ""
     out = _clean(path)
-    for home in own_homes() if homes is None else homes:
+    homes = own_homes() if homes is None else homes
+    for home in homes:
         if out == home or out.startswith(home + "/"):
             return "~" + out[len(home):]
+    if out.startswith("~") and any(_DRIVE.match(h) for h in homes):
+        # A home on a Windows drive is case-folded with its drive path, so
+        # a ``~`` policy entry for it must be too.
+        return out.casefold()
     return out
 
 

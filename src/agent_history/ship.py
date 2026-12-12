@@ -166,12 +166,13 @@ class State:
 
     def known(self, digest: str) -> bool:
         """Sent, waiting to be sent, or refused for good (oversized here,
-        or too big for the hub)."""
+        too big for the hub, or not in the shape the hub accepts: that is
+        decided by the record alone, so judging it again changes nothing)."""
         return self.db.execute(
             "SELECT 1 FROM shipped WHERE hash = ? UNION ALL "
             "SELECT 1 FROM queued WHERE hash = ? UNION ALL "
             "SELECT 1 FROM dropped WHERE hash = ? "
-            "AND reason IN ('oversized', 'too_big')",
+            "AND (reason IN ('oversized', 'too_big') OR reason LIKE 'invalid:%')",
             (digest, digest, digest)
         ).fetchone() is not None
 
@@ -698,6 +699,16 @@ def upload(files: list[Path], dest: str, key: str | None) -> bool:
 
 # ------------------------------------------------------------- re-checking
 
+
+def batch_lines(text: str) -> list[str]:
+    """The records of a batch file, split as the hub splits them: on
+    ``\\n`` only, one trailing newline allowed. Not ``str.splitlines``,
+    which also breaks on U+2028, U+2029, U+0085 and others that
+    ``json.dumps(ensure_ascii=False)`` writes raw inside a string."""
+    if not text:
+        return []
+    return text.removesuffix("\n").split("\n")
+
 def recheck(state: State, outbox: Path, files: list[Path],
             policy: "policy_mod.Policy", contract: bool = False
             ) -> tuple[list[Path], Counter]:
@@ -714,7 +725,7 @@ def recheck(state: State, outbox: Path, files: list[Path],
     dropped: Counter[str] = Counter()
     for path in files:
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = batch_lines(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError):
             keep.append(path)   # the upload reports it
             continue
@@ -1187,7 +1198,7 @@ def split_batch(state: State, outbox: Path, path: Path) -> list[Path] | None:
     tracking is split too; its records leave the queue and are collected
     again later (the hub deduplicates them)."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = batch_lines(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return None
     if len(lines) < 2:
