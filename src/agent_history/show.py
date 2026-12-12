@@ -86,6 +86,7 @@ def run(target: str, *, around: str | None = None, limit: int = 40,
         as_json: bool = False, where: str | None = None,
         tenant: str | None = None) -> int:
     """``where`` is None (local first, then the hub), "local", or "hub"."""
+    hub_http.reset_notes()
     configured = remote.transport()
     if where == "hub" and not configured:
         print(f"error: --hub needs {remote.NEEDS}", file=sys.stderr)
@@ -127,11 +128,14 @@ def render(target: str, rows: list[dict], *, as_json: bool,
         print(json.dumps(rows, indent=2))
         return 0
 
+    # Text from a transcript or a hub never reaches the terminal raw.
+    rows = [{key: search.safe(value) if isinstance(value, str) else value
+             for key, value in row.items()} for row in rows]
     first = rows[0]
     elsewhere = (f"  machine={first['machine']}"
-                 if first["machine"] != config.machine_id() else "")
+                 if first["machine"] != search.safe(config.machine_id()) else "")
     if tenant:
-        elsewhere += f"  tenant={tenant}"
+        elsewhere += f"  tenant={search.safe(tenant)}"
     print(f"{first['agent']}  session={first['session_id']}  "
           f"cwd={first['cwd'] or '?'}{elsewhere}")
     if first.get("session_uid"):

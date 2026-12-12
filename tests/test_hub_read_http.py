@@ -373,3 +373,172 @@ def test_read_settings_are_read_from_env(monkeypatch):
     monkeypatch.setenv("AGENT_HISTORY_HUB_HOST", "127.0.0.1:8770")
     assert config.read_hub() == config.ReadHub("http://127.0.0.1:8770", "/r.token",
                                                "127.0.0.1:8770")
+
+
+# --- review of 7a276ba: malformed rows fall back, never crash ---------------------
+
+BAD_FIELDS = [
+    {"score": "x"}, {"score": True}, {"distance": float("nan")},
+    {"timestamp": 123}, {"text": None}, {"machine": ["a"]},
+    {"session_uid": 5}, {"sidechain": "yes"}, {"tenant": {"a": 1}},
+    {"recency": "high"}, {"agent_type": ["x"]},
+]
+
+
+def _bad(fields, text="hub bad deploy pipeline notes"):
+    return {**hub_hit(text), **fields}
+
+
+@pytest.mark.parametrize("fields", BAD_FIELDS)
+def test_hub_only_all_rows_malformed_is_a_clean_error(hub, capsys, fields):
+    hub.search_rows = [_bad(fields)]
+    assert search.run("deploy pipeline", where="hub") == 1
+    cap = capsys.readouterr()
+    assert "error: hub search failed:" in cap.err
+    assert "malformed" in cap.err
+    assert "Traceback" not in cap.err + cap.out
+
+
+@pytest.mark.parametrize("fields", BAD_FIELDS)
+def test_hub_only_bad_rows_are_dropped_with_one_note(hub, capsys, fields):
+    hub.search_rows = [_bad(fields), hub_hit("hub good deploy pipeline notes")]
+    assert search.run("deploy pipeline", where="hub", agent="hermes,codex") == 0
+    cap = capsys.readouterr()
+    assert "hub good" in cap.out and "hub bad" not in cap.out
+    assert len([l for l in cap.err.splitlines() if "malformed" in l]) == 1
+
+
+@pytest.mark.parametrize("fields", BAD_FIELDS)
+def test_merged_bad_hub_rows_keep_local_results(hub, local_index, capsys, fields):
+    hub.search_rows = [_bad(fields)]
+    assert search.run("deploy pipeline", mode="text") == 0
+    cap = capsys.readouterr()
+    assert "local first" in cap.out
+    assert "malformed" in _one_warning(cap.err)
+
+
+@pytest.mark.parametrize("fields", BAD_FIELDS)
+def test_show_hub_malformed_rows(hub, capsys, fields):
+    uid = str(uuid.uuid4())
+    hub.sessions["h1"] = [{**_session(uid, 1)[0], **fields}]
+    assert show.run("h1", where="hub", around="2026-01-01") == 1
+    cap = capsys.readouterr()
+    assert "error: hub show failed:" in cap.err and "malformed" in cap.err
+    # One bad record among good ones is dropped; the rest still show.
+    hub.sessions["h1"] = _session(uid, 3) + [{**_session(uid, 1)[0], **fields}]
+    assert show.run("h1", where="hub", around="2026-01-02", limit=2) == 0
+    cap = capsys.readouterr()
+    assert "turn 1" in cap.out
+    assert len([l for l in cap.err.splitlines() if "malformed" in l]) == 1
+
+
+def test_rows_caps_text_and_row_count():
+    from agent_history import hub_http
+    long = "y" * (hub_http.TEXT_MAX + 10)
+    rows = hub_http._rows([hub_hit(long)] + [hub_hit(f"r{i}") for i in range(30)],
+                          max_rows=hub_http.SEARCH_K_MAX)
+    assert len(rows) == hub_http.SEARCH_K_MAX
+    assert len(rows[0]["text"]) == hub_http.TEXT_MAX
+
+
+def test_rows_none_fields_take_the_defaults(hub, capsys):
+    row = hub_hit("hub nulls deploy pipeline notes")
+    row.update(machine=None, timestamp=None, cwd=None, score=None)
+    hub.search_rows = [row]
+    assert search.run("deploy pipeline", where="hub") == 0
+    assert "hub nulls" in capsys.readouterr().out
+
+
+# --- review of 7a276ba: rows filtered here are reported, not silently lost --------
+
+def test_own_machine_rows_crowding_out_the_hub_get_a_note(hub, local_index, capsys):
+    hub.search_rows = ([hub_hit(f"own {i} deploy pipeline notes", machine="testbox")
+                        for i in range(20)]
+                       + [hub_hit("laptop deploy pipeline notes", machine="laptop")])
+    assert search.run("deploy pipeline", mode="text") == 0
+    cap = capsys.readouterr()
+    assert "laptop deploy" not in cap.out
+    notes = [l for l in cap.err.splitlines() if "filtered out here" in l]
+    assert len(notes) == 1, cap.err
+    assert "20 from this machine" in notes[0] and "at most 20" in notes[0]
+    assert "exclude_machine" not in hub.bodies("/v1/search")[0]
+
+
+def test_window_excluding_every_hub_row_gets_a_note(hub, capsys):
+    hub.search_rows = _hub_rows()
+    window, _ = search.time_options(since="2026-06-01")
+    assert search.run("deploy pipeline", where="hub", window=window) == 0
+    cap = capsys.readouterr()
+    assert "(no matches)" in cap.out
+    notes = [l for l in cap.err.splitlines() if "filtered out here" in l]
+    assert len(notes) == 1 and "2 by the filters" in notes[0], cap.err
+
+
+def test_no_note_when_nothing_was_filtered(hub, capsys):
+    hub.search_rows = _hub_rows()
+    window, _ = search.time_options(since="2025-01-01")
+    assert search.run("deploy pipeline", where="hub", window=window) == 0
+    assert "filtered out here" not in capsys.readouterr().err
+
+
+# --- review of 7a276ba: terminal control characters from the hub -----------------
+
+EVIL = "deploy \x1b]52;c;ZXZpbA==\x07 \x1b[2J \x9b31m done\r\x00"
+
+
+def test_human_search_output_escapes_control_characters(hub, capsys):
+    row = hub_hit("hub " + EVIL)
+    row["machine"] = "srv\x1b[2J"
+    row["cwd"] = "/srv\x1b]0;t\x07"
+    hub.search_rows = [row]
+    for full in (False, True):
+        assert search.run("deploy", where="hub", full=full) == 0
+        out = capsys.readouterr().out
+        assert not any(c in out for c in "\x1b\x07\x9b\x00\r")
+        assert "\\x1b]52;c;ZXZpbA==\\x07" in out and "@srv\\x1b[2J" in out
+    assert search.run("deploy", where="hub", as_json=True, full=True) == 0
+    assert _json_out(capsys)[0]["text"] == "hub " + EVIL
+
+
+def test_human_show_output_escapes_control_characters(hub, capsys):
+    uid = str(uuid.uuid4())
+    rows = _session(uid, 2)
+    rows[1]["text"] = "line one\n" + EVIL + "\ttabbed"
+    rows[0]["machine"] = rows[1]["machine"] = "srv\x1b[2J"
+    hub.sessions["h1"] = rows
+    assert show.run("h1", where="hub") == 0
+    out = capsys.readouterr().out
+    assert not any(c in out for c in "\x1b\x07\x9b\x00\r")
+    assert "line one" in out and "\ttabbed" in out and "machine=srv\\x1b[2J" in out
+    assert show.run("h1", where="hub", as_json=True) == 0
+    assert _json_out(capsys)[1]["text"].startswith("line one\n" + EVIL)
+
+
+# --- review of 7a276ba: small things -----------------------------------------------
+
+@pytest.mark.parametrize("options", [{"query": "   "}, {"cwd": "  "},
+                                     {"machine": " \t"}])
+def test_blank_query_or_filter_is_a_local_error(hub, capsys, options):
+    query = options.pop("query", "deploy pipeline")
+    assert search.run(query, where="hub", **options) == 1
+    err = capsys.readouterr().err
+    assert "error: hub search failed:" in err and "HTTP 400" not in err
+    assert hub.requests == []
+
+
+def test_stale_note_is_printed_once_per_search(hub, capsys):
+    hub.mode = "stale"
+    hub.search_rows = _hub_rows()
+    assert search.run("deploy pipeline", where="hub", agent="hermes,codex") == 0
+    assert capsys.readouterr().err.count("still indexing") == 1
+    assert search.run("deploy pipeline", where="hub") == 0
+    assert capsys.readouterr().err.count("still indexing") == 1
+
+
+def test_fact_hub_over_http_only_says_it_is_not_supported(hub, capsys, monkeypatch):
+    monkeypatch.delenv("AGENT_HISTORY_REMOTE", raising=False)
+    assert cli.main(["fact", "list", "--hub"]) == 1
+    err = capsys.readouterr().err
+    assert "not supported over the http hub" in err
+    assert "AGENT_HISTORY_REMOTE" not in err
+    assert hub.requests == []

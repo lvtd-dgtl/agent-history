@@ -52,6 +52,17 @@ they have no corresponding tags.
   `--local` / `--hub` and the local fallback on an offline, locked or
   refusing hub are as over ssh. Options the hub does not take are applied to
   its rows, except `--mode` and `--tenant`, which are reported.
+  Each hub row is type-checked field by field: a malformed row is left out
+  with one note (all of them malformed: the hub counts as unavailable), text
+  is cut at 1 Mi characters. When rows the hub sent are filtered out here
+  (this machine's own in a merged search, excluded machines, `--since`,
+  roles, the length floor, the per-session cap) and fewer than k remain, one
+  note says how many and why: the hub sends at most 20. A blank query or
+  filter is refused locally. `fact --hub` over an http-only hub says facts
+  are not supported there in M1.
+- Human-format `search` and `show` output writes C0/C1 control characters
+  (except newline and tab) as `\xNN`, so transcript or hub text cannot drive
+  the terminal; `--json` is unchanged.
 
 ### Changed
 - Batches are also capped at 1 MiB of encoded bytes (newlines included). A

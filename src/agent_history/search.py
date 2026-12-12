@@ -28,6 +28,7 @@ The time axis (all opt-in; default ranking is unchanged):
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections import Counter
 
@@ -321,6 +322,7 @@ def run(
     per_session: int | None = None,
 ) -> int:
     """``where`` is None (decide), "local", or "hub"."""
+    hub_http.reset_notes()
     side = _side(where, machine)
     if side is None:
         return 1
@@ -445,11 +447,11 @@ def _hub_results(query: str, *, agent: str | None, k: int, sort: str,
 def _note_http_limits(*, k: int, mode: str) -> None:
     """Say, once per search, which options the http hub cannot honour."""
     if mode != "hybrid":
-        print(f"note: the http hub searches in hybrid mode; --mode {mode} "
-              "applies to local results only", file=sys.stderr)
+        hub_http.note(f"the http hub searches in hybrid mode; --mode {mode} "
+                      "applies to local results only")
     if k > hub_http.SEARCH_K_MAX:
-        print(f"note: the http hub returns at most {hub_http.SEARCH_K_MAX} "
-              "results per agent", file=sys.stderr)
+        hub_http.note(f"the http hub returns at most {hub_http.SEARCH_K_MAX} "
+                      "results per agent")
 
 
 def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
@@ -469,8 +471,13 @@ def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
     The rest is applied to the rows it returns: excluded machines and agents,
     roles, subagents, the length floor, the time window, recency, the
     per-session cap and newest-first order. When any of those can drop rows
-    the hub is asked for its maximum, so the k kept are the best it has.
-    ``mode`` cannot be applied (``_note_http_limits`` says so); ``full`` needs
+    the hub is asked for its maximum (``SEARCH_K_MAX``), and the k kept are
+    the best of those: rows the hub ranked lower are never seen, so the
+    filters here can leave fewer than k, or none, even when the hub holds
+    more matches. When they do, one note on stderr says how many rows were
+    filtered out here and why (``_note_filtered``). The contract has no way
+    to exclude a machine, so in a merged search the hub's top rows may all
+    be this machine's own. ``mode`` cannot be applied (``_note_http_limits`` says so); ``full`` needs
     nothing, as the hub always sends whole chunks. Raises remote.RemoteError.
     """
     if tenant:
@@ -484,8 +491,14 @@ def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
     rows = hub_http.search(query, k=hub_http.SEARCH_K_MAX if narrowing else k,
                            machine=machine, agent=agent, project=cwd)
     rows = [{**_HUB_DEFAULTS, **row} for row in rows]
+    sent = len(rows)
+    own = config.machine_id()
+    own_dropped = sum(1 for r in rows if r.get("machine") == own and own in skip)
+    skipped = 0
     if skip:
-        rows = [r for r in rows if r.get("machine") not in skip]
+        kept = [r for r in rows if r.get("machine") not in skip]
+        skipped = len(rows) - len(kept) - own_dropped
+        rows = kept
     # Facts are what the hub held at its end of the window it was not told
     # about, and a "newest" listing never leads with them: drop them then.
     hub_facts = ([r for r in rows if r.get("role") == facts.ROLE]
@@ -494,18 +507,39 @@ def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
                  if not filters.exclude_agents & {facts.AGENT}
                  and (not filters.roles or facts.ROLE in filters.roles)
                  and filters.subagents != "only"]
-    rows = [r for r in rows if r.get("role") != facts.ROLE
-            and window.contains(r.get("timestamp"))
+    transcript = [r for r in rows if r.get("role") != facts.ROLE]
+    rows = [r for r in transcript if window.contains(r.get("timestamp"))
             and filters.keep(_as_tuple(r))]
     if recency is not None and sort == "relevance":
         anchor = window.until if window.until is not None else time.time()
         rows = apply_recency(rows, recency, anchor)
     if per_session:
         rows = cap_per_session(rows, per_session)
+    filtered = len(transcript) - len(rows)
+    if len(rows) < k:
+        _note_filtered(agent, sent=sent, own=own_dropped, machines=skipped,
+                       filtered=filtered, k=k)
     rows = rows[:k]
     if sort != "relevance":
         rows = _order(rows, sort)
     return hub_facts[:k] + rows
+
+
+def _note_filtered(agent: str | None, *, sent: int, own: int, machines: int,
+                   filtered: int, k: int) -> None:
+    """Say why fewer than k hub rows are left, when rows were dropped here."""
+    parts = [f"{n} {why}" for n, why in ((own, "from this machine"),
+                                          (machines, "from excluded machines"),
+                                          (filtered, "by the filters"))
+             if n]
+    if not parts:
+        return
+    whose = f" for agent {agent}" if agent else ""
+    hub_http.note(
+        f"the http hub sent {sent} row(s){whose} (it sends at most "
+        f"{hub_http.SEARCH_K_MAX}); {own + machines + filtered} were filtered "
+        f"out here ({', '.join(parts)}), so fewer than {k} hub results are "
+        "shown and the hub may hold more")
 
 
 def _as_tuple(row: dict) -> tuple:
@@ -597,8 +631,26 @@ def sub_label(row: dict) -> str:
     return " [" + " ".join(parts) + "]"
 
 
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def safe(value) -> str:
+    """``value`` for a terminal: C0 and C1 control characters, DEL included,
+    are written as ``\\xNN`` so text from a transcript or a hub cannot move
+    the cursor, clear the screen or set the clipboard. Newline and tab stay."""
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", str(value))
+
+
 def _print_row(position: int, result: dict, full: bool,
                label_tenant: bool = False) -> None:
+    result = {**result, **{name: safe(result[name]) for name in (
+        "text", "machine", "cwd", "agent", "role", "file", "timestamp",
+        "tenant", "agent_id", "agent_type", "profile")
+        if isinstance(result.get(name), str)}}
+    if isinstance(result.get("fact"), dict) and isinstance(
+            result["fact"].get("subject"), str):
+        result["fact"] = {**result["fact"],
+                          "subject": safe(result["fact"]["subject"])}
     if result.get("role") == facts.ROLE:
         ranking = "fact"
     elif result.get("recency") is not None and result["score"] is not None:
