@@ -21,6 +21,12 @@ readers use this module:
   (``adapters/inbox.py``) keeps reading batches that are already in the
   inbox, from today's rsync shippers, exactly as before: lenient per line,
   machine from the directory name, a claimed machine ignored.
+
+``origin``, ``cwd`` and ``session_id`` in an uploaded line are opaque strings
+from the shipper (absolute, relative or with ``..``): they name places on
+that machine. Ingest, the index and MCP only store, compare and print them;
+nothing opens, stats or joins them as paths here (`store.orphaned_counts`
+counts another machine's chunks without looking their origin up).
 """
 from __future__ import annotations
 

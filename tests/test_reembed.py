@@ -146,3 +146,19 @@ def test_reembed_refuses_while_an_index_run_holds_the_lock(orphaned_index,
     assert "lock" in capsys.readouterr().err
     # And with the lock free again, it proceeds.
     assert index.run_reembed() == 0
+
+def test_reindex_counts_another_machines_chunks_even_if_the_path_exists_here(
+        transcripts, fake_embed, capsys):
+    # On a hub, a shipped chunk's origin names a path on the shipper. If the
+    # same path happens to exist here, the chunk still cannot be rebuilt.
+    path = transcripts("proj", "s", [msg("user", "a transcript shipped from the laptop")])
+    assert index.run() == 0
+    db, _ = store.open_for_write()
+    db.execute("UPDATE chunks SET machine = 'laptop'")
+    db.commit()
+    db.close()
+    assert path.exists()
+    assert index.run(reindex=True) == 1
+    assert "refused" in capsys.readouterr().err
+    db = store.open_for_read()
+    assert db.execute("SELECT count(*) FROM chunks").fetchone()[0] == 1

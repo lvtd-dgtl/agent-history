@@ -92,6 +92,9 @@ they have no corresponding tags.
   start again (see Operators).
 
 ### Changed
+- `reindex` counts chunks shipped from another machine (a hub) as existing
+  only in the index, so it refuses without `--force`. Before, an origin
+  path that happened to exist on the hub made them look rebuildable.
 - Batches are also capped at 1 MiB of encoded bytes (newlines included). A
   record over that alone is refused for http destinations, and still travels
   alone to the rsync hub.
