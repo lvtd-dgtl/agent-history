@@ -70,6 +70,13 @@ def isolated_env(tmp_path, monkeypatch):
     """Point every path at tmp_path and clear inherited configuration."""
     for name in _LEAKY:
         monkeypatch.delenv(name, raising=False)
+    # Ship destinations and policy, including named ones (..._URL_<NAME>).
+    import os
+    for name in list(os.environ):
+        if name.startswith(("AGENT_HISTORY_HUB_URL", "AGENT_HISTORY_HUB_TOKEN_FILE",
+                            "AGENT_HISTORY_HUB_HOST", "AGENT_HISTORY_SHIP_",
+                            "CLAUDE_HISTORY_HUB_", "CLAUDE_HISTORY_SHIP_")):
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AGENT_HISTORY_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("AGENT_HISTORY_PROJECTS", str(tmp_path / "projects"))
     # Pin every adapter inside tmp_path so a developer's real transcripts

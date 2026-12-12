@@ -62,6 +62,19 @@ SPACE_MARGIN = 64 * 2**20   # free space to leave beyond the copy itself
 LOCK_TIMEOUT = 600          # seconds to wait for another backup
 TOKEN_FILE = "mcp-tokens.json"
 OUTBOXES = ("outbox", "facts-outbox", "notes-outbox")
+
+
+def outboxes() -> list[str]:
+    """OUTBOXES plus each ship destination's own ``outbox-<name>``."""
+    home = config.data_home()
+    extra = sorted(p.name for p in home.glob("outbox-*") if p.is_dir()) \
+        if home.is_dir() else []
+    return [*OUTBOXES, *extra]
+
+
+def _is_outbox(name: str) -> bool:
+    return name in OUTBOXES or (name.startswith("outbox-") and "/" not in name
+                                and "\\" not in name and ".." not in name)
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _FAILURES = (OSError, sqlite3.Error, shutil.Error)
 
@@ -366,7 +379,7 @@ def _snapshot_unlocked(reason: str, *, kind: str, label: str | None) -> Path | N
             shutil.copy2(token, work / TOKEN_FILE)
             config.secure_file(work / TOKEN_FILE)
             extras.append(TOKEN_FILE)
-        for box in OUTBOXES:
+        for box in outboxes():
             source = config.data_home() / box
             if source.is_dir():
                 _copy_tree(source, work / box)
@@ -781,8 +794,8 @@ def restore(path: Path) -> Path | None:
                               "there for recovery by hand)", file=sys.stderr)
                         continue
                     _copy_db(path / name, home / name)
-                for box in OUTBOXES:
-                    if box in manifest.get("extras", []) and (path / box).is_dir():
+                for box in [e for e in manifest.get("extras", []) if _is_outbox(e)]:
+                    if (path / box).is_dir():
                         _copy_tree(path / box, home / box, only_missing=True)
                 # The data is now as the backup's version wrote it: so is the
                 # stamp, or none when unknown, and a newer version's next

@@ -120,6 +120,15 @@ def _build_parser() -> argparse.ArgumentParser:
                      dest="backfill",
                      help="also send chunks already in the local index "
                           "(covers transcripts no longer on disk)")
+    shp.add_argument("--policy", metavar="FILE", default=None,
+                     help="JSON allow-list of agents and projects that may ship "
+                          "(else AGENT_HISTORY_SHIP_POLICY; an http destination "
+                          "ships nothing without one)")
+    shp.add_argument("--to", metavar="NAME", default=None, dest="only",
+                     help="only this destination (ssh, hub, or a named one)")
+    shp.add_argument("--status", action="store_true",
+                     help="show each destination's waiting, held and received "
+                          "batches; send nothing")
 
     sjb = sub.add_parser(
         "ship-jobs", help="send claude -p job transcripts to the hub "
@@ -875,8 +884,20 @@ def _cmd_doctor() -> int:
     if config.hub_mode():
         print(f"hub:        THIS install is a hub (inbox {config.inbox_dir()}; "
               "redaction forced)")
-    if config.hub_ingest():
-        print(f"ship to:    {config.hub_ingest()}  (agent-history ship)")
+    try:
+        dests = config.destinations()
+    except config.DestinationError as exc:
+        dests = []
+        print(f"ship to:    MISCONFIGURED — {exc}")
+    for line in ship.status_lines(dests):
+        print(f"ship to:    {line}" if not line.startswith("  ") else f"           {line}")
+    if dests:
+        try:
+            pol = ship.load_policy()
+            print("ship policy: " + (pol.source if pol else
+                  "none (ssh ships everything; http destinations ship nothing)"))
+        except ship.policy_mod.PolicyError as exc:
+            print(f"ship policy: INVALID — {exc}")
     if config.remote_url():
         print(f"search hub: {config.remote_url()}")
 
@@ -1102,7 +1123,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                             where=args.where, tenant=args.tenant)
         if args.command == "ship":
             return ship.run(dry_run=args.dry_run, backfill=args.backfill,
-                            migrate_only=args.migrate)
+                            migrate_only=args.migrate, policy_path=args.policy,
+                            only=args.only, status=args.status)
         if args.command == "ship-jobs":
             from . import jobs
             return jobs.run(args.final, dry_run=args.dry_run, wait=args.wait)
