@@ -11,6 +11,36 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Added
+- **Ship to http hubs.** `AGENT_HISTORY_HUB_URL` (and named
+  `AGENT_HISTORY_HUB_URL_<NAME>`) adds destinations that `POST /v1/batches`
+  to a local manager such as SessionHull's `shull serve`: loopback-only plain
+  http, a bearer token read from a `0600` file, exact `Host`, no `Origin`,
+  `Idempotency-Key` = sha256 of the body. A batch settles only on a `200`
+  receipt whose sha256 matches (`duplicate` true or false); a lost reply is
+  retried with the same bytes and settles once; `503`/connection errors
+  wait for the next run; `422` holds with back-off; `413` is set aside.
+- **Per-destination ship state.** Each destination has its own outbox and
+  state (`outbox-<name>/`, `ship-<name>.db`, both in backups), so a second
+  hub gets its own copy. The rsync destination keeps `outbox/` and
+  `ship.db`: existing machines move nothing and re-send nothing.
+- **`ship --policy FILE` / `AGENT_HISTORY_SHIP_POLICY`**: an allow-list of
+  agents and projects, applied to the preview, backfill, `sync`, queueing and
+  every retry. http destinations ship nothing without one; the rsync
+  destination is unchanged without one.
+- `ship --status` and `ship --to NAME`; `doctor` lists every destination
+  with its waiting and held batches.
+- Redaction patterns for Boat API keys and age secret keys.
+
+### Changed
+- Batches are also capped at 1 MiB of encoded bytes (newlines included). A
+  record over that alone is refused for http destinations, and still travels
+  alone to the rsync hub.
+- `cwd`, `origin`, aliases and extra metadata are redacted on the wire, not
+  only the text. For http destinations (and the rsync one with
+  `AGENT_HISTORY_SHIP_TILDE_HOME=1`) a leading home directory is written as
+  `~`; `--cwd` filters given a full home path also match that form.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

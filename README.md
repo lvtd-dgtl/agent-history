@@ -775,10 +775,85 @@ $ agent-history ship --backfill-from-index  # also chunks already in your index,
 Run it from a timer (`deploy/machine/`: a systemd user unit every 2
 minutes). With `AGENT_HISTORY_HUB_INGEST` set, the SessionEnd/PreCompact
 hooks ship too, right after indexing. Shipping is idempotent and crash-safe:
-new records are written to `outbox/` as immutable batches (at most 2000 lines),
+new records are written to `outbox/` as immutable batches (at most 2000 lines
+and 1 MiB of encoded bytes, newlines included; a line is never split),
 uploaded with `rsync --remove-source-files`, and a record counts as shipped
 only once its batch has left the outbox. A failed upload leaves the batches in
 place for the next run; overlapping runs no-op under a lock.
+
+**Shipping to an http hub (SessionHull).** Besides the rsync destination,
+`ship` can POST to a local manager such as `shull serve`, which forwards over
+its own encrypted tunnel. Each destination has its own state and outbox, so
+every hub gets its own full copy and one being down holds back no other:
+
+```console
+$ export AGENT_HISTORY_HUB_URL=http://127.0.0.1:8765          # destination "hub"
+$ export AGENT_HISTORY_HUB_TOKEN_FILE=~/.config/sessionhull-dev/ingest.token   # 0600
+$ export AGENT_HISTORY_SHIP_POLICY=~/.config/agent-history/ship-policy.json
+$ export AGENT_HISTORY_HUB_URL_WORK=http://127.0.0.1:8766     # another, "work"
+$ export AGENT_HISTORY_HUB_TOKEN_FILE_WORK=~/.config/sessionhull-dev/work.token
+$ agent-history ship --dry-run              # per destination, policy applied
+$ agent-history ship                        # every destination (--to hub: one)
+$ agent-history ship --status               # waiting, held and received, per destination
+```
+
+- **Where state lives.** The rsync destination (named `ssh`) keeps `ship.db`
+  and `outbox/` exactly as before, so an existing machine upgrades with
+  nothing moved and nothing re-sent. An http destination `<name>` has
+  `ship-<name>.db` and `outbox-<name>/` beside them; backups cover both.
+- **The transport.** Plain `http://` is allowed only to a loopback IP
+  (`127.0.0.1`, `::1`); `https://` (certificate-checked) to anything. The
+  bearer token is read at send time from `AGENT_HISTORY_HUB_TOKEN_FILE`, which
+  must be owner-only (`chmod 600`; anything group- or world-readable is
+  refused) — never from argv or an environment value, and never printed. The
+  `Host` header is exactly the URL's `host:port` (or
+  `AGENT_HISTORY_HUB_HOST`), no `Origin` is sent, and `*_proxy` is ignored.
+- **Settle only on a receipt.** Each batch goes as `POST /v1/batches` with
+  `Idempotency-Key: <sha256 of the body>`. It counts as shipped only on a
+  `200` whose `sha256` equals the body's (`duplicate: true` counts the same),
+  and the receipt (sha, bytes, records, duplicate, time) is kept in the
+  destination's state. A reply lost after the hub wrote the batch is retried
+  with the same bytes and key, and settles once. `503 vault_locked`, `401`/
+  `403` and connection errors leave everything for the next run. `422` (or
+  `400`, or a receipt that does not match) holds the batch and retries it only
+  after a growing back-off (15 min, 1 h, 4 h, then daily); `413` renames it
+  `*.jsonl.too-big` and never resends it. Held batches show in
+  `ship --status` and `doctor`.
+- **Oversized records.** A record whose line alone is over 1 MiB is refused
+  for an http destination (counted in the run's output and in `--status`,
+  never split, never sent); the rest still ship. The rsync hub has no such
+  limit, so there such a record travels in a batch of its own, as before.
+- **Home directories.** For an http destination, a leading home directory in
+  `cwd` and `origin` is written as `~` (`/home/<u>`, `/Users/<u>`, `/root`,
+  `/mnt/<d>/Users/<u>`, `C:\Users\<u>`, and this account's own home), so user
+  names stay home. The rsync destination keeps full paths unless
+  `AGENT_HISTORY_SHIP_TILDE_HOME=1`, so an existing hub's sessions keep
+  matching. `search --cwd` and `sessions --cwd` given a full home path also
+  match the `~` form, so project filters keep working on a hub.
+
+**The ship policy** (`ship --policy FILE` or `AGENT_HISTORY_SHIP_POLICY`)
+lists exactly which agents and projects may leave the machine:
+
+```json
+{"agents": ["claude-code", "codex"],
+ "projects": ["~/repos/sessionhull", "/srv/work/site"]}
+```
+
+Both keys are required and no other is accepted, so a typo cannot widen it;
+`"*"` in a list allows everything in it. A record ships when its agent is
+listed and its project is: the project is the record's `cwd` (or, with no
+`cwd`, its `origin` path), normalised like the paths above (home as `~`, `\`
+as `/`, no trailing `/`, Windows drives case-insensitive), and a listed
+project allows its own directory and everything under it, never a sibling
+that shares a prefix (`~/repos/app` does not allow `~/repos/app2`). The
+policy is applied to the `--dry-run` preview, to `--backfill-from-index`, to
+`sync`, when records are queued, and again to every batch already waiting
+before it is sent: a project removed from the policy sends nothing more (its
+waiting lines are dropped and recorded, and are collected again if the
+policy later allows them). Without a policy the rsync destination ships
+everything as it always has; **an http destination ships nothing** (default
+deny). A policy file that cannot be read or parsed stops shipping everywhere.
+`ship-jobs`, notes and facts go only to the rsync hub, as before.
 
 **The hub** sets `AGENT_HISTORY_HUB=1` and `AGENT_HISTORY_INBOX=<dir>`. In hub
 mode only the inbox is indexed (never the hub's own transcripts) and
@@ -828,7 +903,19 @@ command in `authorized_keys`, never from the client's request.
   and `scrub`, stored chunks are first stitched back into whole records, so a secret
   cut by a chunk boundary is still redacted whole. A chunk that cannot be stitched
   is redacted alone, and a long base64-like run touching its edge is replaced with
-  `[REDACTED:fragment]` as a safety net.)
+  `[REDACTED:fragment]` as a safety net.) Not only the text: `cwd`, `origin`,
+  link aliases and any extra metadata on the wire are redacted the same way.
+  Patterns cover private keys, Anthropic, OpenAI, GitHub, AWS, Slack, Stripe,
+  Google, 1Password, Scribe, Boat (`boat_` + 32 or more base62 characters) and
+  age (`AGE-SECRET-KEY-1…`, `AGE-PLUGIN-…-1…`) keys, JWTs, bearer tokens,
+  passwords in URLs and `name=value` assignments with a secret-sounding name.
+  **What still gets through in prose:** a secret with no recognisable prefix
+  that is not written as an assignment (a bare random password or hex key in
+  a sentence, "the password is hunter2"), a value split across lines or
+  quoted strangely, short values (under 8 characters), personal data (names,
+  e-mail addresses, phone numbers, addresses), customer data pasted from a
+  database, internal host names and IPs, and paths outside a home directory.
+  Keep such projects out with the ship policy.
 - **Two kinds of key, both pinned.** Ingest keys are `command="rrsync -wo
   <dir>",restrict`: they can only write into one directory and cannot read
   anything back. Search keys are `command="agent-history serve-ssh
@@ -1425,6 +1512,12 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_MACHINE` | short hostname | This machine's name in a shared index |
 | `AGENT_HISTORY_HUB_INGEST` | – | rsync destination for `ship`, e.g. `ahub@host:` |
 | `AGENT_HISTORY_HUB_KEY` | – | ssh identity file for uploads |
+| `AGENT_HISTORY_HUB_URL` | – | http destination `hub` for `ship`: `http://127.0.0.1:<port>` (loopback only) or `https://…` |
+| `AGENT_HISTORY_HUB_TOKEN_FILE` | – | Path of the bearer token for `AGENT_HISTORY_HUB_URL`; must be `0600` (required with it) |
+| `AGENT_HISTORY_HUB_HOST` | URL's `host:port` | Exact `Host` header for `AGENT_HISTORY_HUB_URL` |
+| `AGENT_HISTORY_HUB_URL_<NAME>` | – | More http destinations, named `<name>` (lower case, `_` as `-`), each with its own `..._TOKEN_FILE_<NAME>` and optional `..._HOST_<NAME>` |
+| `AGENT_HISTORY_SHIP_POLICY` | – | Ship policy file (agents and projects allowed to ship); `ship --policy` overrides it. Without one, http destinations ship nothing |
+| `AGENT_HISTORY_SHIP_TILDE_HOME` | off | `1` writes the home directory as `~` in `cwd`/`origin` for the rsync destination too (always on for http) |
 | `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results |
 | `AGENT_HISTORY_REMOTE_KEY` | – | ssh identity file for hub searches |
 | `AGENT_HISTORY_HUB` | – | `1` makes this install a hub: inbox only, redaction forced |
