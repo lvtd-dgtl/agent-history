@@ -360,9 +360,12 @@ def orphaned_counts(db: sqlite3.Connection) -> tuple[int, int]:
     index is their only surviving copy: their source no longer exists on
     disk, or they came from an on-demand import (`agent-history import`)
     that no adapter re-reads. `db:<path>#<table>` origins are checked
-    against the database file path inside them. Chunks another machine
-    shipped here (a hub) always count: their origin names a path on that
-    machine, never one this machine could re-read, so it is not looked up.
+    against the database file path inside them. On a hub
+    (``AGENT_HISTORY_HUB=1``), chunks another machine shipped here always
+    count: their origin names a path on that machine, never one the hub
+    could re-read, so it is not looked up. Elsewhere a chunk stamped with
+    another machine name (this machine renamed, or AGENT_HISTORY_MACHINE
+    set later) is judged by its origin as before.
     """
     from pathlib import Path
 
@@ -370,13 +373,14 @@ def orphaned_counts(db: sqlite3.Connection) -> tuple[int, int]:
     from .adapters import IMPORT_ONLY_AGENTS
 
     own = config.machine_id()
+    hub = config.hub_mode()
     rows = db.execute(
         "SELECT agent, origin, machine, count(*) FROM chunks "
         "GROUP BY agent, origin, machine"
     ).fetchall()
     chunks = origins = 0
     for agent, origin, machine, count in rows:
-        if machine is not None and machine != own:
+        if hub and machine is not None and machine != own:
             origins += 1
             chunks += count
             continue
