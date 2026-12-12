@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 
-from agent_history import cli, config, remote, search, show, store
+from agent_history import cli, config, hub_http, remote, search, show, store
 import fakehub
 from test_remote_search import Calls, Done, hub_hit, put
 
@@ -451,17 +451,42 @@ def test_rows_none_fields_take_the_defaults(hub, capsys):
 
 # --- review of 7a276ba: rows filtered here are reported, not silently lost --------
 
-def test_own_machine_rows_crowding_out_the_hub_get_a_note(hub, local_index, capsys):
+def _crowded(hub):
     hub.search_rows = ([hub_hit(f"own {i} deploy pipeline notes", machine="testbox")
                         for i in range(20)]
                        + [hub_hit("laptop deploy pipeline notes", machine="laptop")])
+
+
+def test_a_merged_search_asks_the_hub_to_leave_this_machine_out(hub, local_index,
+                                                                capsys):
+    _crowded(hub)
+    assert search.run("deploy pipeline", mode="text") == 0
+    cap = capsys.readouterr()
+    assert "laptop deploy" in cap.out
+    assert "filtered out here" not in cap.err
+    assert hub.bodies("/v1/search")[0]["exclude_machine"] == ["testbox"]
+
+
+def test_own_machine_rows_crowding_out_an_older_hub_get_a_note(hub, local_index,
+                                                               capsys):
+    hub.ignore_exclude = True
+    _crowded(hub)
     assert search.run("deploy pipeline", mode="text") == 0
     cap = capsys.readouterr()
     assert "laptop deploy" not in cap.out
     notes = [l for l in cap.err.splitlines() if "filtered out here" in l]
     assert len(notes) == 1, cap.err
     assert "20 from this machine" in notes[0] and "at most 20" in notes[0]
-    assert "exclude_machine" not in hub.bodies("/v1/search")[0]
+
+
+def test_only_machine_ids_the_hub_accepts_are_sent_at_most_16(hub):
+    hub.search_rows = [hub_hit("laptop deploy pipeline notes", machine="laptop")]
+    many = {f"box{i:02d}" for i in range(20)} | {"-bad", "bad.", "", "x" * 65}
+    hub_http.search("deploy pipeline", k=5, exclude_machine=many)
+    sent = hub.bodies("/v1/search")[0]["exclude_machine"]
+    assert sent == sorted(f"box{i:02d}" for i in range(20))[:16]
+    hub_http.search("deploy pipeline", k=5, exclude_machine={"-bad"})
+    assert "exclude_machine" not in hub.bodies("/v1/search")[1]
 
 
 def test_window_excluding_every_hub_row_gets_a_note(hub, capsys):

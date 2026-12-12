@@ -165,6 +165,7 @@ class FakeReadHub:
         self.sessions: dict[str, list[dict]] = {}
         self.requests: list[dict] = []
         self.mode = "ok"
+        self.ignore_exclude = False
         hub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -208,10 +209,20 @@ class FakeReadHub:
                     k = data.get("k", 8)
                     if not isinstance(data.get("query"), str) or type(k) is not int \
                             or not 1 <= k <= 20 or set(data) - {"query", "k", "machine",
-                                                                "agent", "project"}:
+                                                                "agent", "project",
+                                                                "exclude_machine"}:
                         return self._send(400, {"error": "invalid_request"})
+                    skip = data.get("exclude_machine", [])
+                    skip = [skip] if isinstance(skip, str) else skip
+                    if "exclude_machine" in data and (
+                            not isinstance(skip, list) or not 1 <= len(skip) <= 16
+                            or not all(isinstance(m, str) for m in skip)):
+                        return self._send(400, {"error": "bad_request"})
+                    if hub.ignore_exclude:   # a hub older than the field
+                        skip = []
                     rows = [r for r in hub.search_rows
-                            if all(data.get(f) is None or (
+                            if r.get("machine") not in skip and
+                            all(data.get(f) is None or (
                                 data[f] in (r.get("cwd") or "") if f == "project"
                                 else r.get(f) == data[f])
                                 for f in ("machine", "agent", "project"))][:k]

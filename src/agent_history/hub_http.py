@@ -17,6 +17,7 @@ carries the token, so callers keep the ssh path's fall-back behaviour.
 from __future__ import annotations
 
 import json
+import re
 import math
 import sys
 import uuid
@@ -60,11 +61,23 @@ def _blank(value: str) -> bool:
     return not value.strip()
 
 
+# SessionHull's machine id rule (gateway/records.py ``machine_id``). An
+# exclusion the hub would refuse with 400 is not sent; the caller still
+# filters it out of the rows.
+_HUB_MACHINE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_])?")
+EXCLUDE_MAX = 16
+
+
 def search(query: str, *, k: int, machine: str | None = None,
-           agent: str | None = None, project: str | None = None) -> list[dict]:
+           agent: str | None = None, project: str | None = None,
+           exclude_machine: list[str] | tuple[str, ...] | set[str] | None = None,
+           ) -> list[dict]:
     """The hub's rows for ``query``: agent-history ``search_rows`` dicts,
     in the hub's rank order. ``project`` is the hub's name for ``--cwd`` (a
-    substring of the directory). Raises remote.RemoteError."""
+    substring of the directory). ``exclude_machine`` asks the hub to leave
+    those machines out before it picks k (at most 16 that pass its id rule
+    are sent; a hub older than the field ignores it, so callers still filter
+    the rows). Raises remote.RemoteError."""
     if _blank(query) or len(query) > QUERY_MAX:
         raise remote.RemoteError(
             f"the http hub takes queries of 1 to {QUERY_MAX} characters "
@@ -79,6 +92,10 @@ def search(query: str, *, k: int, machine: str | None = None,
         if len(value) > QUERY_MAX:
             raise remote.RemoteError(f"the http hub's {name} filter is too long")
         payload[name] = value
+    excluded = sorted(m for m in set(exclude_machine or ())
+                      if isinstance(m, str) and _HUB_MACHINE.fullmatch(m))
+    if excluded:
+        payload["exclude_machine"] = excluded[:EXCLUDE_MAX]
     return _rows(_call("/v1/search", payload), max_rows=SEARCH_K_MAX)
 
 

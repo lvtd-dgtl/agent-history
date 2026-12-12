@@ -475,9 +475,10 @@ def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
     the best of those: rows the hub ranked lower are never seen, so the
     filters here can leave fewer than k, or none, even when the hub holds
     more matches. When they do, one note on stderr says how many rows were
-    filtered out here and why (``_note_filtered``). The contract has no way
-    to exclude a machine, so in a merged search the hub's top rows may all
-    be this machine's own. ``mode`` cannot be applied (``_note_http_limits`` says so); ``full`` needs
+    filtered out here and why (``_note_filtered``). Excluded machines
+    (this machine's own, in a merged search) are sent as ``exclude_machine``
+    so the hub fills k with other machines' rows; they are filtered here too,
+    for a hub older than that field. ``mode`` cannot be applied (``_note_http_limits`` says so); ``full`` needs
     nothing, as the hub always sends whole chunks. Raises remote.RemoteError.
     """
     if tenant:
@@ -489,7 +490,8 @@ def _http_hub_rows(query: str, *, agent: str | None, k: int, sort: str,
     narrowing = bool(filters or skip or window or per_session
                      or recency is not None)
     rows = hub_http.search(query, k=hub_http.SEARCH_K_MAX if narrowing else k,
-                           machine=machine, agent=agent, project=cwd)
+                           machine=machine, agent=agent, project=cwd,
+                           exclude_machine=skip)
     rows = [{**_HUB_DEFAULTS, **row} for row in rows]
     sent = len(rows)
     own = config.machine_id()
