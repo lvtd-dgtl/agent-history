@@ -60,18 +60,21 @@ def test_a_malformed_policy_is_refused(tmp_path, body, needle):
         policy.load(path)
 
 
-def test_project_matching_is_by_directory_with_home_normalised(tmp_path):
+def test_project_matching_is_by_directory_with_home_normalised(tmp_path, monkeypatch):
+    # ~ is this account's own home only; other homes stay distinct.
+    monkeypatch.setenv("HOME", "/home/bob")
     p = policy.load(_policy(tmp_path, agents=["claude-code", "codex"],
                             projects=["~/repos/app", "/srv/site/", "C:\\Work\\Proj"]))
     ok = [("/home/bob/repos/app", ""), ("/home/bob/repos/app/src", ""),
-          ("/Users/bob/repos/app", ""), ("C:\\Users\\bob\\repos\\app\\x", ""),
-          ("/mnt/c/Users/bob/repos/app", ""), ("/srv/site", ""),
+          ("/home/bob//repos/app/", ""), ("/srv/site", ""),
           ("/srv//site/a/", ""), ("c:\\work\\proj\\sub", ""),
           ("", "/home/bob/repos/app/notes.md")]   # no cwd: judged by origin
     for cwd, origin in ok:
         assert p.denies("codex", cwd, origin) is None, (cwd, origin)
     no = [("/home/bob/repos/app2", ""), ("/home/bob/repos", ""), ("/srv/sites", ""),
-          ("/srv", ""), ("", ""), ("/tmp/home/bob/repos/app", "")]
+          ("/srv", ""), ("", ""), ("/tmp/home/bob/repos/app", ""),
+          ("/Users/bob/repos/app", ""), ("C:\\Users\\bob\\repos\\app\\x", ""),
+          ("/mnt/c/Users/bob/repos/app", ""), ("/home/alice/repos/app", "")]
     for cwd, origin in no:
         assert p.denies("codex", cwd, origin) == "project", (cwd, origin)
     assert p.denies("gemini-cli", "/srv/site", "") == "agent"
@@ -186,7 +189,8 @@ def test_ssh_retry_rechecks_the_policy_too(transcripts, ssh_landing, tmp_path,  
     both = _policy(tmp_path, projects=["/work", "/secret"], name="both.json")
     _two_projects(transcripts)
     monkeypatch.setattr(ship, "upload", lambda files, dest, key: False)
-    ship.run(policy_path=str(both))
+    # --policy reaches the ssh destination only when it is named.
+    ship.run(policy_path=str(both), only="ssh")
 
     def upload(files, dest, key):
         for f in files:
@@ -195,13 +199,13 @@ def test_ssh_retry_rechecks_the_policy_too(transcripts, ssh_landing, tmp_path,  
         return True
 
     monkeypatch.setattr(ship, "upload", upload)
-    assert ship.run(policy_path=str(_policy(tmp_path))) == 0
+    assert ship.run(policy_path=str(_policy(tmp_path)), only="ssh") == 0
     assert [r["cwd"] for r in _lines(ssh_landing)] == ["/work/app"]
 
 
-def test_sync_applies_the_policy_and_a_broken_one_ships_nothing(
+def test_sync_applies_the_ssh_policy_and_a_broken_one_ships_nothing(
         transcripts, ssh_landing, tmp_path, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("AGENT_HISTORY_SHIP_POLICY", str(_policy(tmp_path)))
+    monkeypatch.setenv("AGENT_HISTORY_SHIP_POLICY_SSH", str(_policy(tmp_path)))
     a = transcripts("work", "s", [msg("user", "a record from the allowed project here",
                                       cwd="/work/app", session="w1")])
     b = transcripts("secret", "s", [msg("user", "a record from the private project here",
@@ -210,19 +214,19 @@ def test_sync_applies_the_policy_and_a_broken_one_ships_nothing(
     assert [r["cwd"] for r in _lines(ssh_landing)] == ["/work/app"]
     bad = tmp_path / "bad.json"
     bad.write_text("{not json")
-    monkeypatch.setenv("AGENT_HISTORY_SHIP_POLICY", str(bad))
+    monkeypatch.setenv("AGENT_HISTORY_SHIP_POLICY_SSH", str(bad))
     c = transcripts("work", "s2", [msg("user", "another record from the allowed one",
                                        cwd="/work/app", session="w2")])
     assert sync.sync_files([c], do_index=False) is False
     assert len(_lines(ssh_landing)) == 1
 
 
-def test_a_broken_policy_stops_ship_for_every_destination(transcripts, ssh_landing,  # noqa: F811
-                                                         tmp_path, monkeypatch, capsys):
+def test_a_broken_policy_named_for_ssh_stops_it(transcripts, ssh_landing,  # noqa: F811
+                                               tmp_path, monkeypatch, capsys):
     bad = tmp_path / "bad.json"
     bad.write_text('{"agents": ["*"]}')
     _two_projects(transcripts)
-    assert ship.run(policy_path=str(bad)) == 1
+    assert ship.run(policy_path=str(bad), only="ssh") == 1
     assert "missing" in capsys.readouterr().err
     assert _lines(ssh_landing) == []
 

@@ -2,7 +2,8 @@
 
 It follows CONTRACT.md "M1 Hub" for POST /v1/batches: bearer token, exact
 Host, no Origin, Idempotency-Key = sha256 of the body, at most 1 MiB, every
-line a JSON object whose machine is the token's; one stored copy per sha.
+line valid under the hub's FORMAT 1 rules (``accepts``, machine included); one
+stored copy per sha.
 Behaviour can be switched per test (``mode``) to answer 503, 422, drop the
 reply after storing, or return a wrong receipt.
 """
@@ -11,9 +12,57 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX = 1024 * 1024
+
+
+def accepts(line: str, machine: str) -> bool:
+    """A copy of SessionHull's FORMAT 1 record validator (gateway/records.py
+    at 111b055), kept here on purpose so the client is checked against the
+    hub's rules, not against its own."""
+
+    def distinct(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError()
+        return fields
+
+    def invalid(value):
+        raise ValueError()
+
+    try:
+        line.encode("utf-8").decode("utf-8", "strict")
+        row = json.loads(line, object_pairs_hook=distinct, parse_constant=invalid)
+        if (
+            not isinstance(row, dict)
+            or type(row.get("v")) is not int or row["v"] != 1
+            or row.get("machine") != machine
+            or row.get("role") not in ("user", "assistant", "system", "tool")
+            or not all(isinstance(row.get(k), str) for k in
+                       ("agent", "session_id", "timestamp", "origin", "cwd", "text"))
+            or not row["agent"].strip() or not row["text"].strip()
+            or row["agent"] in ("fact", "note", "job", "notes", "jobs", "facts")
+            or any("\x1f" in row[k] for k in ("agent", "session_id", "origin"))
+            or any(not isinstance(row[k], str) for k in
+                   ("agent_id", "agent_type", "fork_of") if k in row)
+            or type(row.get("sidechain", False)) is not bool
+        ):
+            return False
+        if "session_uid" in row:
+            uid = row["session_uid"]
+            if not isinstance(uid, str) or str(uuid.UUID(uid)) != uid:
+                return False
+        aliases = row.get("aliases", [])
+        if not isinstance(aliases, list) or not all(
+                isinstance(pair, list) and len(pair) == 2
+                and all(isinstance(x, str) for x in pair) for pair in aliases):
+            return False
+        json.dumps(row, ensure_ascii=False, allow_nan=False).encode()
+    except (ValueError, UnicodeError):
+        return False
+    return True
 
 
 class FakeHub:
@@ -61,11 +110,13 @@ class FakeHub:
                 sha = hashlib.sha256(body).hexdigest()
                 if self.headers.get("Idempotency-Key") != sha:
                     return self._send(400, {"error": "bad_idempotency_key"})
-                lines = body.decode("utf-8").splitlines()
-                for line in lines:
-                    rec = json.loads(line)
-                    if not isinstance(rec, dict) or rec.get("machine") != hub.machine:
-                        return self._send(422, {"error": "wrong_machine"})
+                try:
+                    lines = body.decode("utf-8").splitlines()
+                except UnicodeError:
+                    lines = None
+                if lines is None or not all(accepts(line, hub.machine) for line in lines):
+                    # As the real gateway: one code for every invalid batch.
+                    return self._send(422, {"error": "invalid_batch"})
                 if hub.mode == "reject":
                     return self._send(422, {"error": "invalid_record"})
                 duplicate = sha in hub.stored

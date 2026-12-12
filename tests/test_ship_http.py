@@ -223,21 +223,25 @@ def test_a_mismatched_receipt_never_settles(transcripts, http_hub):
     assert len(list(config.outbox_dir("hub").glob("*.jsonl"))) == 1
 
 
-def test_a_batch_the_hub_calls_too_big_is_marked_and_never_resent(
+def test_a_batch_the_hub_calls_too_big_is_split_and_lone_lines_kept_aside(
         transcripts, http_hub, monkeypatch, capsys):
-    monkeypatch.setattr(fakehub, "MAX", 50)
+    monkeypatch.setattr(fakehub, "MAX", 50)   # not even one line fits
     _three(transcripts)
     assert ship.run() == 1
-    assert "too big" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "too big" in err
     assert not list(config.outbox_dir("hub").glob("*.jsonl"))
-    (kept,) = config.outbox_dir("hub").glob("*" + ship.TOO_BIG)
+    kept = list(config.outbox_dir("hub").glob("*" + ship.TOO_BIG))
+    assert len(kept) == 3 and all(len(k.read_text().splitlines()) == 1 for k in kept)
     db = _db()
-    assert db.execute("SELECT status FROM held").fetchone() == ("too_big",)
+    assert db.execute("SELECT count(*) FROM held WHERE status = 'too_big'"
+                      ).fetchone()[0] == 3
     assert db.execute("SELECT count(*) FROM shipped").fetchone()[0] == 0
-    assert db.execute("SELECT count(*) FROM queued").fetchone()[0] == 3
+    assert db.execute("SELECT count(*) FROM queued").fetchone()[0] == 0
+    n = len(http_hub.requests)
+    assert n == 5   # 3 lines, then 1 + 2, then 1 + 1
     ship.run()
-    assert len(http_hub.requests) == 1, "not sent again"
-    assert _db().execute("SELECT count(*) FROM shipped").fetchone()[0] == 0
+    assert len(http_hub.requests) == n, "not sent again"
     ship.run(status=True)
     assert "too_big" in capsys.readouterr().out
 

@@ -12,31 +12,34 @@ project is listed. ``"*"`` in either list allows every value.
 **Project** means the record's working directory (``cwd``); a record without
 one (memory files, docs) is judged by its ``origin`` path instead. Both the
 record's path and each listed project are normalised the same way before
-comparing: the home directory becomes ``~`` (``/home/<u>``, ``/Users/<u>``,
-``/root``, ``/mnt/<d>/Users/<u>``, ``C:\\Users\\<u>`` and this account's own
-home), ``\\`` becomes ``/``, repeated and trailing ``/`` are dropped, and a
-Windows drive path compares case-insensitively. A listed project then
-matches its own directory and everything below it, never a sibling that
-merely shares a prefix (``~/repos/app`` does not allow ``~/repos/app2``).
-Listed projects must be absolute or start with ``~``.
+comparing: ``\\`` becomes ``/``, repeated and trailing ``/`` and ``.``
+segments are dropped, a Windows drive path compares case-insensitively, and
+**this account's own home** (``~``; on Windows also ``%USERPROFILE%``)
+becomes ``~``. Another user's home is *not* ``~``: on a shared machine
+``~/repos/app`` never allows ``/home/<someone-else>/repos/app`` (list that
+path in full to allow it). A path with a ``..`` segment is never allowed,
+and a listed project may not contain one. A listed project then matches its
+own directory and everything below it, segment by segment, never a sibling
+that merely shares a prefix (``~/repos/app`` does not allow
+``~/repos/app2``). Listed projects must be absolute or start with ``~``.
 
 Where it applies: `ship` (and its ``--dry-run`` preview and
 ``--backfill-from-index``) checks each record before it is queued, and every
 upload re-checks the batches already waiting in the outbox, so a project
 removed from the policy after its records were queued sends nothing more.
-`sync` applies the same policy. Without a policy the ssh destination ships
-everything, as it always has; an http destination ships nothing (default
-deny).
+Each destination has its own policy (see ``ship.policy_for``): an http
+destination ships nothing without one (default deny); the ssh destination
+ignores every policy unless one is named for it, so a policy meant for a
+new hub never narrows the existing one.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-
-from . import redact
 
 _KEYS = {"agents", "projects"}
 _OPTIONAL = {"version", "comment"}
@@ -47,18 +50,47 @@ class PolicyError(ValueError):
     """The policy file is missing, unreadable or malformed."""
 
 
-def normalise(path: str | None) -> str:
+def _clean(path: str) -> str:
+    """Separators as ``/``, no repeated or trailing ``/``, no ``.`` segments,
+    a drive path case-folded. ``..`` is kept (and then refused)."""
+    out = path.replace("\\", "/")
+    out = re.sub(r"/{2,}", "/", out)
+    parts = out.split("/")
+    if "." in parts:
+        out = "/".join(p for p in parts if p != ".") or "/"
+    if len(out) > 1:
+        out = out.rstrip("/")
+    if _DRIVE.match(out) or re.match(r"^[A-Za-z]:$", out):
+        out = out.casefold()
+    return out
+
+
+def own_homes() -> tuple[str, ...]:
+    """This account's home directory, cleaned: ``~`` and, on Windows,
+    ``%USERPROFILE%``. Never anyone else's."""
+    out: list[str] = []
+    for raw in (os.path.expanduser("~"), os.environ.get("USERPROFILE") or ""):
+        if raw and raw != "~":
+            home = _clean(raw)
+            if len(home) > 1 and home not in out:
+                out.append(home)
+    return tuple(out)
+
+
+def normalise(path: str | None, homes: tuple[str, ...] | None = None) -> str:
     """The comparable form of a path (see the module docstring)."""
     if not path:
         return ""
-    out = redact.home_tilde(path, os.path.expanduser("~"))
-    out = out.replace("\\", "/")
-    out = re.sub(r"/{2,}", "/", out)
-    if len(out) > 1:
-        out = out.rstrip("/")
-    if _DRIVE.match(out):
-        out = out.casefold()
+    out = _clean(path)
+    for home in own_homes() if homes is None else homes:
+        if out == home or out.startswith(home + "/"):
+            return "~" + out[len(home):]
     return out
+
+
+def escapes(path: str) -> bool:
+    """Whether a normalised path has a ``..`` segment."""
+    return ".." in path.split("/")
 
 
 @dataclass(frozen=True)
@@ -66,6 +98,11 @@ class Policy:
     agents: frozenset[str]
     projects: tuple[str, ...]
     source: str = ""
+
+    def digest(self) -> str:
+        """Identity of what this policy allows: changes when it does."""
+        return hashlib.sha256(json.dumps(
+            [sorted(self.agents), sorted(self.projects)]).encode()).hexdigest()
 
     def project_of(self, cwd: str | None, origin: str | None) -> str:
         return normalise(cwd) or normalise(origin)
@@ -79,7 +116,7 @@ class Policy:
         if "*" in self.projects:
             return None
         path = self.project_of(cwd, origin)
-        if not path:
+        if not path or escapes(path):
             return "project"
         for project in self.projects:
             if path == project or path.startswith(project.rstrip("/") + "/"):
@@ -123,6 +160,9 @@ def load(path: str | os.PathLike) -> Policy:
         if not (raw.startswith(("/", "~", "\\")) or re.match(r"^[A-Za-z]:[\\/]", raw)):
             raise PolicyError(f"ship policy {p}: project {raw!r} must be an "
                               "absolute path or start with ~")
-        projects.append(normalise(raw))
+        clean = normalise(raw)
+        if escapes(clean):
+            raise PolicyError(f"ship policy {p}: project {raw!r} must not contain '..'")
+        projects.append(clean)
     return Policy(frozenset(a.strip() for a in data["agents"]), tuple(projects),
                   source=str(p))

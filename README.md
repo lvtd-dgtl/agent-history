@@ -789,7 +789,7 @@ every hub gets its own full copy and one being down holds back no other:
 ```console
 $ export AGENT_HISTORY_HUB_URL=http://127.0.0.1:8765          # destination "hub"
 $ export AGENT_HISTORY_HUB_TOKEN_FILE=~/.config/sessionhull-dev/ingest.token   # 0600
-$ export AGENT_HISTORY_SHIP_POLICY=~/.config/agent-history/ship-policy.json
+$ export AGENT_HISTORY_SHIP_POLICY=~/.config/agent-history/ship-policy.json   # http destinations
 $ export AGENT_HISTORY_HUB_URL_WORK=http://127.0.0.1:8766     # another, "work"
 $ export AGENT_HISTORY_HUB_TOKEN_FILE_WORK=~/.config/sessionhull-dev/work.token
 $ agent-history ship --dry-run              # per destination, policy applied
@@ -805,7 +805,10 @@ $ agent-history ship --status               # waiting, held and received, per de
   (`127.0.0.1`, `::1`); `https://` (certificate-checked) to anything. The
   bearer token is read at send time from `AGENT_HISTORY_HUB_TOKEN_FILE`, which
   must be owner-only (`chmod 600`; anything group- or world-readable is
-  refused) — never from argv or an environment value, and never printed. The
+  refused) — never from argv or an environment value, and never printed.
+  On Windows that mode check is skipped (there are no POSIX mode bits):
+  keep the token file in your own profile and restrict its ACL yourself
+  (`icacls <file> /inheritance:r /grant:r "%USERNAME%:R"`). The
   `Host` header is exactly the URL's `host:port` (or
   `AGENT_HISTORY_HUB_HOST`), no `Origin` is sent, and `*_proxy` is ignored.
 - **Settle only on a receipt.** Each batch goes as `POST /v1/batches` with
@@ -816,9 +819,29 @@ $ agent-history ship --status               # waiting, held and received, per de
   with the same bytes and key, and settles once. `503 vault_locked`, `401`/
   `403` and connection errors leave everything for the next run. `422` (or
   `400`, or a receipt that does not match) holds the batch and retries it only
-  after a growing back-off (15 min, 1 h, 4 h, then daily); `413` renames it
-  `*.jsonl.too-big` and never resends it. Held batches show in
+  after a growing back-off (15 min, 1 h, 4 h, then daily). A batch that
+  disappears from the outbox without a receipt is never counted as shipped:
+  its records are collected again. `413` splits the batch in halves and sends
+  them in its place, down to single lines; a single line the hub still
+  refuses is renamed `*.jsonl.too-big`, its record is listed as refused
+  (`ship --status`) and never collected again. Held batches show in
   `ship --status` and `doctor`.
+- **Machine id.** SessionHull refuses (`422`) a batch whose records'
+  `machine` is not the machine id its ingest token was issued for. Records
+  carry `config.machine_id()` (`AGENT_HISTORY_MACHINE`, else the short host
+  name; `doctor` prints it), which is also what `shull machine add` defaults
+  to: add the machine under that same id. A `422` is held like any refusal,
+  and `ship --status` / `doctor` say "machine mismatch?" beside it.
+- **Transcripts only, and only what the hub accepts.** An http hub
+  (SessionHull M1) refuses a whole batch for one bad line, so nothing it
+  would refuse is queued for it, whatever the policy allows: no `fact`,
+  `note` or `job` records (even with `"agents": ["*"]`), `cwd` and `origin`
+  always strings (`""` when unknown), a known role, non-blank agent and text,
+  no `\x1f` in agent, session id or origin, a canonical `session_uid`, and
+  strict UTF-8. Such a record is counted in the run's output, recorded as
+  refused (`ship --status`), and re-checked on later runs; batches already
+  waiting are cleaned the same way before they are sent. The rsync hub's
+  lines are unchanged.
 - **Oversized records.** A record whose line alone is over 1 MiB is refused
   for an http destination (counted in the run's output and in `--status`,
   never split, never sent); the rest still ship. The rsync hub has no such
@@ -828,11 +851,27 @@ $ agent-history ship --status               # waiting, held and received, per de
   `/mnt/<d>/Users/<u>`, `C:\Users\<u>`, and this account's own home), so user
   names stay home. The rsync destination keeps full paths unless
   `AGENT_HISTORY_SHIP_TILDE_HOME=1`, so an existing hub's sessions keep
-  matching. `search --cwd` and `sessions --cwd` given a full home path also
+  matching. **Do not turn that on for an ssh hub that already holds this
+  machine's history** without planning for it: it changes `cwd` and
+  `origin` on the wire, so memory and doc files (pseudo sessions, whose
+  identity includes the origin) arrive as new sessions beside the old ones,
+  and `--cwd` filters on the hub see two spellings of every path. `search --cwd` and `sessions --cwd` given a full home path also
   match the `~` form, so project filters keep working on a hub.
 
-**The ship policy** (`ship --policy FILE` or `AGENT_HISTORY_SHIP_POLICY`)
-lists exactly which agents and projects may leave the machine:
+**The ship policy** lists exactly which agents and projects may leave the
+machine. Each destination has its own:
+
+| Destination | Policy, first match wins |
+|---|---|
+| http `<name>` | `ship --policy FILE`; `AGENT_HISTORY_SHIP_POLICY_<NAME>`; `AGENT_HISTORY_SHIP_POLICY`; else **ships nothing** |
+| rsync (`ssh`) | `ship --to ssh --policy FILE`; `AGENT_HISTORY_SHIP_POLICY_SSH`; else ships everything, as it always has |
+
+So a policy written for a new http hub never narrows what an existing rsync
+hub receives (nor rewrites the batches already waiting for it); the rsync
+destination is filtered only when a policy is named for it. `<NAME>` is the
+destination name upper-cased with `-` as `_` (the default http destination
+is `hub`: `AGENT_HISTORY_SHIP_POLICY_HUB`). `doctor` prints which file each
+destination uses.
 
 ```json
 {"agents": ["claude-code", "codex"],
@@ -842,18 +881,26 @@ lists exactly which agents and projects may leave the machine:
 Both keys are required and no other is accepted, so a typo cannot widen it;
 `"*"` in a list allows everything in it. A record ships when its agent is
 listed and its project is: the project is the record's `cwd` (or, with no
-`cwd`, its `origin` path), normalised like the paths above (home as `~`, `\`
-as `/`, no trailing `/`, Windows drives case-insensitive), and a listed
-project allows its own directory and everything under it, never a sibling
-that shares a prefix (`~/repos/app` does not allow `~/repos/app2`). The
-policy is applied to the `--dry-run` preview, to `--backfill-from-index`, to
-`sync`, when records are queued, and again to every batch already waiting
-before it is sent: a project removed from the policy sends nothing more (its
-waiting lines are dropped and recorded, and are collected again if the
-policy later allows them). Without a policy the rsync destination ships
-everything as it always has; **an http destination ships nothing** (default
-deny). A policy file that cannot be read or parsed stops shipping everywhere.
-`ship-jobs`, notes and facts go only to the rsync hub, as before.
+`cwd`, its `origin` path), normalised (`\` as `/`, no repeated or trailing
+`/`, no `.` segments, Windows drives case-insensitive, and **this account's
+own home** as `~`). `~` is never another user's home: on a shared machine
+`~/repos/app` does not allow `/home/<someone-else>/repos/app` (list that
+path in full if you mean it). A path with a `..` segment is never allowed,
+and a listed project cannot contain one. A listed project allows its own
+directory and everything under it, segment by segment, never a sibling that
+shares a prefix (`~/repos/app` does not allow `~/repos/app2`). The policy is
+applied to the `--dry-run` preview, to `--backfill-from-index`, to `sync`
+(the rsync destination's policy), when records are queued, and again to
+every batch already waiting before it is sent: a project removed from the
+policy sends nothing more (its waiting lines are dropped and recorded, and
+are collected again if the policy later allows them). When a destination's
+policy changes, its backfill starts again from the first indexed row, so
+rows an earlier policy denied are collected once the new one allows them
+(rows already sent are skipped). A policy file that cannot be read or parsed
+stops shipping to the destinations it applies to.
+`ship-jobs`, notes and facts go only to the rsync hub, as before, and **no
+ship policy applies to them**: with a policy set, they still reach the rsync
+hub unfiltered.
 
 **The hub** sets `AGENT_HISTORY_HUB=1` and `AGENT_HISTORY_INBOX=<dir>`. In hub
 mode only the inbox is indexed (never the hub's own transcripts) and
