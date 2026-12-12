@@ -745,3 +745,113 @@ def test_existing_token_file_keeps_its_tools(hub, monkeypatch):
     store_ = mcp_auth.TokenStore()
     assert store_.authenticate(tokens["w"]).machine == "claude-ai"
     assert all(store_.authenticate(t).uses_mcp for t in tokens.values())
+
+
+# ----------------------------------------------- expected Host (M1, item 7)
+
+PUBLIC = "history.hub.example.test"
+INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-06-18", "capabilities": {},
+    "clientInfo": {"name": "t", "version": "0"}}}
+
+
+def raw_post(app, headers: list[tuple[bytes, bytes]], body=INIT, path="/mcp"):
+    """One request straight into the ASGI app, headers exactly as given
+    (httpx would merge a duplicate Host)."""
+    payload = json.dumps(body).encode()
+    out = {"status": None, "body": b""}
+
+    async def main():
+        async with app.server.session_manager.run():
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if sent:
+                    return {"type": "http.disconnect"}
+                sent = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    out["status"] = message["status"]
+                elif message["type"] == "http.response.body":
+                    out["body"] += message.get("body", b"")
+
+            await app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                       "method": "POST", "scheme": "http", "path": path,
+                       "raw_path": path.encode(), "root_path": "", "query_string": b"",
+                       "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8765),
+                       "headers": headers}, receive, send)
+
+    anyio.run(main)
+    return out
+
+
+def h(token, host=PUBLIC.encode(), *extra):
+    return [(b"host", host), (b"authorization", f"Bearer {token}".encode()),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"), *extra]
+
+
+def guarded():
+    return mcp_server.http_app(mcp_server.Gate(mcp_auth.TokenStore()),
+                               expected_host=PUBLIC)
+
+
+def test_expected_host_initializes_without_421(hub):
+    out = raw_post(guarded(), h(hub["tokens"]["read"]))
+    assert out["status"] == 200, out
+    assert json.loads(out["body"])["result"]["serverInfo"]["name"] == "agent-history"
+    # case and the port the proxy forwards are compared exactly, case-folded
+    assert raw_post(guarded(), h(hub["tokens"]["read"],
+                                 PUBLIC.upper().encode()))["status"] == 200
+
+
+@pytest.mark.parametrize("headers,status", [
+    (lambda t: h(t, b"evil.example.test"), 421),
+    (lambda t: h(t, b"127.0.0.1:8765"), 421),
+    (lambda t: h(t, PUBLIC.encode() + b":444"), 421),
+    (lambda t: [x for x in h(t) if x[0] != b"host"], 400),
+    (lambda t: h(t, PUBLIC.encode(), (b"host", PUBLIC.encode())), 400),
+    (lambda t: h(t, PUBLIC.encode(), (b"host", b"evil.example.test")), 400),
+    (lambda t: h(t, PUBLIC.encode(), (b"origin", b"")), 403),
+    (lambda t: h(t, PUBLIC.encode(), (b"origin", f"https://{PUBLIC}".encode())), 403),
+    (lambda t: h(t, PUBLIC.encode(), (b"origin", b"http://127.0.0.1:8765")), 403),
+])
+def test_expected_host_refuses_everything_else(hub, headers, status):
+    out = raw_post(guarded(), headers(hub["tokens"]["read"]))
+    assert out["status"] == status, out
+    assert b"serverInfo" not in out["body"]
+
+
+def test_expected_host_still_needs_a_token(hub):
+    assert raw_post(guarded(), h("wrong-" * 8))["status"] == 401
+
+
+def test_without_expected_host_behaviour_is_unchanged(hub):
+    token = hub["tokens"]["read"]
+    assert raw_post(app_for(), h(token, b"127.0.0.1:8765"))["status"] == 200
+    assert raw_post(app_for(), h(token))["status"] == 421  # the SDK's own check
+    assert raw_post(app_for(), h(token, b"127.0.0.1:8765",
+                                 (b"origin", b"http://127.0.0.1:8765")))["status"] == 200
+    assert raw_post(app_for(), h(token, b"127.0.0.1:8765",
+                                 (b"origin", b"https://evil.example.test")))["status"] == 403
+
+
+def test_expected_host_setting(monkeypatch):
+    monkeypatch.delenv("AGENT_HISTORY_MCP_EXPECTED_HOST", raising=False)
+    assert mcp_server.expected_host_setting() is None
+    monkeypatch.setenv("AGENT_HISTORY_MCP_EXPECTED_HOST", " Hub.Example.Test:443 ")
+    assert mcp_server.expected_host_setting() == "hub.example.test:443"
+    assert mcp_server.expected_host_setting("other.test") == "other.test"
+    for bad in ("https://hub.test", "hub.test/mcp", "a.test,b.test", "hub test", "*"):
+        with pytest.raises(ValueError):
+            mcp_server.expected_host_setting(bad)
+    args = cli._build_parser().parse_args(["mcp", "serve", "--expected-host", "h.test"])
+    assert args.expected_host == "h.test"
+
+
+def test_serve_refuses_a_bad_expected_host(hub, capsys):
+    assert mcp_server.serve(expected_host="https://x.test") == 1
+    assert "bare host" in capsys.readouterr().err

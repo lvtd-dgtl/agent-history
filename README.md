@@ -1019,7 +1019,14 @@ characters), with `AGENT_HISTORY_MCP_TENANT` and `AGENT_HISTORY_MCP_MACHINE`.
 (one request, one answer, nothing to keep alive), on **127.0.0.1:8765** by
 default. A non-loopback `--host` is refused unless you pass
 `--allow-non-loopback`, which belongs only behind an authenticating
-TLS-terminating proxy. Requests without a valid token get `401` before they
+TLS-terminating proxy. Behind a proxy that forwards its public name as the
+Host header, set `--expected-host hub.example.com` (or
+`AGENT_HISTORY_MCP_EXPECTED_HOST`): a request must then carry exactly that one
+Host and no `Origin` header at all (an empty one included), and is handed to
+the MCP SDK with a loopback Host so it initialises without `421`; any other
+Host gets `421`, a missing or duplicate Host `400`, any Origin `403`, all
+before the token is checked. Unset, the SDK's own loopback-only check applies
+as before. Requests without a valid token get `401` before they
 reach MCP; `GET /healthz` answers `ok` and nothing else. The tool list a
 client sees, and the `initialize` instructions, are filtered to its token's
 scope (a read-only token is told nothing about write tools), and every call is
@@ -1436,6 +1443,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_MCP_READ_TOKEN` / `_WRITE_TOKEN` | – | Single-tenant alternative to the token file (32+ characters) |
 | `AGENT_HISTORY_MCP_TENANT` / `_MACHINE` | – | Tenant and record provenance for the environment tokens |
 | `AGENT_HISTORY_MCP_TOKEN` | – | The caller's token for `agent-history mcp --stdio` |
+| `AGENT_HISTORY_MCP_EXPECTED_HOST` | – (off) | The one Host header `agent-history mcp` accepts behind a proxy; any Origin is refused (`--expected-host`) |
 
 Switching `AGENT_HISTORY_MODEL` calls for **`agent-history reembed`** —
 vectors from different models are not comparable, and the tool detects the

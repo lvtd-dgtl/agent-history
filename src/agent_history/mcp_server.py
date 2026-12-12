@@ -791,6 +791,57 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+_HOST_VALUE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](?::[0-9]{1,5})?$")
+
+
+def expected_host_setting(value: str | None = None) -> str | None:
+    """The one public Host the server answers to behind a proxy
+    (``--expected-host`` or ``AGENT_HISTORY_MCP_EXPECTED_HOST``), lowercased;
+    None when unset. A value that is not a bare host[:port] is refused."""
+    raw = value if value is not None else (config._env("AGENT_HISTORY_MCP_EXPECTED_HOST", "") or "")
+    raw = raw.strip()
+    if not raw:
+        return None
+    if not _HOST_VALUE.match(raw):
+        raise ValueError(f"expected host {raw!r} must be a bare host or host:port")
+    return raw.lower()
+
+
+class HostGuard:
+    """ASGI wrapper for a server reached through a proxy under one public name.
+
+    The MCP SDK's DNS-rebinding check accepts only loopback Host values (it
+    answers 421 to anything else). With an expected Host configured, a request
+    must carry exactly one Host header equal to it and no Origin header at
+    all (browsers send Origin; the router does not); it is then passed on
+    with the loopback Host the SDK expects. Everything else is refused here,
+    before the SDK or the token check sees it. ``/healthz`` is exempt.
+    """
+
+    def __init__(self, app, expected: str, *, loopback: str) -> None:
+        self.app = app
+        self.expected = expected.lower()
+        self.loopback = loopback.encode("latin-1")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") == "/healthz":
+            return await self.app(scope, receive, send)
+        headers = scope.get("headers", [])
+        hosts = [v for k, v in headers if k.lower() == b"host"]
+        if any(k.lower() == b"origin" for k, _ in headers):
+            return await _plain(send, 403, b'{"error":"origin not allowed"}\n',
+                                content_type=b"application/json")
+        if len(hosts) != 1:
+            return await _plain(send, 400, b'{"error":"exactly one Host header"}\n',
+                                content_type=b"application/json")
+        if hosts[0].decode("latin-1").strip().lower() != self.expected:
+            return await _plain(send, 421, b'{"error":"misdirected request"}\n',
+                                content_type=b"application/json")
+        rewritten = [(k, v) for k, v in headers if k.lower() != b"host"]
+        rewritten.append((b"host", self.loopback))
+        await self.app({**scope, "headers": rewritten}, receive, send)
+
+
 class BearerFrontDoor:
     """ASGI wrapper: no valid token, no MCP. ``/healthz`` answers without a
     token and says nothing but "ok"."""
@@ -828,18 +879,22 @@ async def _plain(send, status: int, body: bytes, *,
     await send({"type": "http.response.body", "body": body})
 
 
-def http_app(gate: Gate, *, host: str = "127.0.0.1", path: str = "/mcp"):
+def http_app(gate: Gate, *, host: str = "127.0.0.1", path: str = "/mcp",
+             port: int = 8765, expected_host: str | None = None):
     """The ASGI app: bearer front door around a stateless, JSON-response
-    Streamable HTTP endpoint (one request, one answer — simple to proxy)."""
+    Streamable HTTP endpoint (one request, one answer — simple to proxy).
+    With ``expected_host``, a HostGuard sits in front of everything."""
     from .mcp_app import build_server
 
     server = build_server(gate)
     inner = server.streamable_http_app(streamable_http_path=path,
                                        stateless_http=True, json_response=True,
                                        host=host)
-    door = BearerFrontDoor(inner, gate)
-    door.server = server  # tests drive its session manager directly
-    return door
+    app = BearerFrontDoor(inner, gate)
+    if expected_host:
+        app = HostGuard(app, expected_host, loopback=f"127.0.0.1:{port}")
+    app.server = server  # tests drive its session manager directly
+    return app
 
 
 def _sdk_missing() -> int:
@@ -850,7 +905,7 @@ def _sdk_missing() -> int:
 
 
 def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
-          allow_non_loopback: bool = False) -> int:
+          allow_non_loopback: bool = False, expected_host: str | None = None) -> int:
     from .mcp_auth import TokenConfigError
 
     try:
@@ -892,9 +947,15 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
               "behind an authenticating, TLS-terminating proxy.", file=sys.stderr)
         return 1
 
+    try:
+        expected = expected_host_setting(expected_host)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
     import uvicorn
 
-    app = http_app(Gate(tokens), host=host)
+    app = http_app(Gate(tokens), host=host, port=port, expected_host=expected)
     print(f"agent-history mcp: http://{host}:{port}/mcp "
           f"({len(tokens)} token(s) from {tokens.path})", file=sys.stderr)
     # No access log: request lines carry nothing secret, but there is no need

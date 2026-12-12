@@ -412,6 +412,12 @@ def _build_parser() -> argparse.ArgumentParser:
                             default=default(False),
                             help="permit a non-loopback --host (only behind an "
                                  "authenticating TLS proxy)")
+        target.add_argument("--expected-host", default=default(None),
+                            metavar="HOST[:PORT]",
+                            help="accept only this Host (the proxy's public "
+                                 "name), refuse any Origin, and hand the SDK "
+                                 "a loopback Host (default: "
+                                 "AGENT_HISTORY_MCP_EXPECTED_HOST, else off)")
     mtok = mcp_sub.add_parser("token", help="manage bearer tokens (hashes only "
                                             "are stored, in a 0600 file)")
     mtok_sub = mtok.add_subparsers(dest="token_command", required=True)
@@ -441,7 +447,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     if args.mcp_command in (None, "serve"):
         return mcp_server.serve(
             transport="stdio" if args.stdio else "http", host=args.host,
-            port=args.port, allow_non_loopback=args.allow_non_loopback)
+            port=args.port, allow_non_loopback=args.allow_non_loopback,
+            expected_host=args.expected_host)
     try:
         if args.token_command == "add":
             token = mcp_auth.add_token(args.name, args.scope, args.tenant,
