@@ -816,6 +816,15 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
     except TokenConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    from .backup import pairing_blockers
+
+    blocked = pairing_blockers()
+    if blocked:
+        print("error: restored from a backup, so tokens and machine pairings must be "
+              "re-issued or checked before serving: " + "; ".join(blocked) + ". Then run "
+              "`agent-history backup confirm-pairing` (with --tenant for a tenant).",
+              file=sys.stderr)
+        return 1
 
     if transport == "stdio":
         # No headers on stdio: the caller proves itself once, with a token in

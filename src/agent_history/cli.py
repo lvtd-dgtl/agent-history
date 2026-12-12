@@ -347,6 +347,9 @@ def _build_parser() -> argparse.ArgumentParser:
                        ("check", "check the live stores and compare with a backup"),
                        ("verify", "check that a backup's files are intact"),
                        ("restore", "put a backup's stores back in place"),
+                       ("confirm-pairing", "after a restore: tokens and machine "
+                                           "pairings were re-issued or checked, so "
+                                           "`mcp serve` may start"),
                        ("delete", "delete one backup")):
         action = bak_sub.add_parser(name, help=text)
         target = action.add_mutually_exclusive_group()
@@ -724,6 +727,14 @@ def _backup_one(args, action: str, backup, json) -> int:
         else:
             backup.print_report(report, no_loss=args.no_loss)
         return 0 if report.ok(args.no_loss) else 1
+    if action == "confirm-pairing":
+        info = backup.pairing_required()
+        if not backup.confirm_pairing():
+            print(f"{config.data_home()}: no restore is waiting for re-pairing")
+            return 0
+        print(f"{config.data_home()}: re-pairing confirmed after the restore from "
+              f"{info.get('restored_from')}; `mcp serve` may start")
+        return 0
     path = backup.resolve(args.name)
     if action == "verify":
         problems = backup.verify(path)
@@ -755,10 +766,18 @@ def _backup_one(args, action: str, backup, json) -> int:
             if backup.TOKEN_FILE in manifest.get("extras", []):
                 print(f"the token file is not restored (it would revive revoked "
                       f"tokens); it is in {path / backup.TOKEN_FILE} if needed.")
+            if backup.INBOX in manifest.get("extras", []):
+                print(f"would put back missing hub inbox files into "
+                      f"{config.inbox_dir() or '(AGENT_HISTORY_INBOX is not set)'}.")
+            print("after restoring, `mcp serve` refuses to start until re-pairing is "
+                  "confirmed (`agent-history backup confirm-pairing`).")
             return 0
         before = backup.restore(path)
         if before:
             print(f"backup of the replaced data: {before}")
+        print("re-pairing required: re-issue (or check) MCP tokens and machine "
+              "pairings, then run `agent-history backup confirm-pairing`; until then "
+              "`mcp serve` refuses to start.")
         report = backup.check(against=path)
         backup.print_report(report)
         return 0 if report.ok(no_loss=True) else 1
