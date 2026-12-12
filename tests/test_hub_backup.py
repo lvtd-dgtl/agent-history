@@ -332,3 +332,75 @@ def test_a_manual_backup_still_copies_processed(hub, fake_embed):
     assert "inbox/.processed/laptop/b1.jsonl" in manifest["contents"]
     assert manifest["processed"]["names"] == ["laptop/b1.jsonl"]
     assert manifest["processed"]["copied"] is True
+
+
+def test_restore_into_a_different_inbox_is_refused_before_writing(hub, fake_embed,
+                                                                 tmp_path, monkeypatch):
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    other = tmp_path / "other-inbox"
+    other.mkdir()
+    monkeypatch.setenv("AGENT_HISTORY_INBOX", str(other))
+    live = config.db_path().read_bytes()
+    count = len(backup.backups())
+    with pytest.raises(backup.BackupError, match="--inbox"):
+        backup.restore(made)
+    assert cli.main(["backup", "restore", made.name, "--yes"]) != 0
+    assert list(other.iterdir()) == [], "nothing written to the configured inbox"
+    assert config.db_path().read_bytes() == live, "no store restored"
+    assert len(backup.backups()) == count, "not even the pre-restore copy"
+    assert backup.pairing_required() is None
+
+
+def test_restore_with_an_explicit_inbox_goes_there(hub, fake_embed, tmp_path,
+                                                   monkeypatch):
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    other = tmp_path / "other-inbox"
+    other.mkdir()
+    monkeypatch.setenv("AGENT_HISTORY_INBOX", str(other))
+    assert cli.main(["backup", "restore", made.name, "--yes", "--inbox", str(other)]) == 0
+    assert (other / "laptop" / "b2.jsonl").is_file()
+    assert (other / ".processed" / "laptop" / "b1.jsonl").is_file()
+    assert backup.pairing_required() is not None
+
+
+def test_batches_indexed_after_the_backup_are_re_queued_by_restore(hub, fake_embed, capsys):
+    seed_hub(hub, fake_embed)
+    assert index.run() == 0  # b2 indexed and archived too
+    made = backup.snapshot("before reindex", kind="operation")
+    drop(hub, "laptop", "b3.jsonl", line("batch B about the walrus rollout, long enough"))
+    assert index.run() == 0
+    assert (hub / ".processed" / "laptop" / "b3.jsonl").exists()
+    assert recall("walrus rollout")
+    capsys.readouterr()
+    backup.restore(made)
+    assert "re-queued 1 batch" in capsys.readouterr().err
+    assert (hub / "laptop" / "b3.jsonl").exists(), "back in the pending inbox"
+    assert (hub / ".processed" / "laptop" / "b1.jsonl").exists(), "known batches stay"
+    assert index.run() == 0
+    assert recall("walrus rollout") == ["batch B about the walrus rollout, long enough"]
+    assert recall("gateway")
+    assert not InboxAdapter().has_pending()
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid"), reason="POSIX ownership")
+def test_restore_as_root_gives_created_inbox_dirs_the_inbox_owner(hub, fake_embed,
+                                                                  monkeypatch):
+    import os
+    import shutil
+
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    shutil.rmtree(hub / "laptop")  # the machine directory is gone
+    hub.chmod(0o750)
+    owned = {}
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda p, uid, gid: owned.__setitem__(str(p), (uid, gid)))
+    backup.restore(made)
+    st = hub.stat()
+    machine = hub / "laptop"
+    assert owned[str(machine)] == (st.st_uid, st.st_gid)
+    assert machine.stat().st_mode & 0o7777 == 0o750
+    assert owned[str(machine / "b2.jsonl")] == (st.st_uid, st.st_gid)
+    assert str(hub) not in owned, "the existing inbox root is left alone"

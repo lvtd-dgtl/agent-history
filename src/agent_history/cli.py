@@ -366,6 +366,10 @@ def _build_parser() -> argparse.ArgumentParser:
         if name in ("restore", "delete"):
             action.add_argument("--yes", action="store_true",
                                 help="do it; without it, only says what would happen")
+        if name == "restore":
+            action.add_argument("--inbox", help="put the backup's hub inbox files here "
+                                                "(needed when it differs from the inbox "
+                                                "the backup was made from)")
         if name == "check":
             action.add_argument("--against", default="latest",
                                 help="backup to compare with (default: latest; "
@@ -767,12 +771,22 @@ def _backup_one(args, action: str, backup, json) -> int:
                 print(f"the token file is not restored (it would revive revoked "
                       f"tokens); it is in {path / backup.TOKEN_FILE} if needed.")
             if backup.INBOX in manifest.get("extras", []):
+                target = args.inbox or config.inbox_dir()
                 print(f"would put back missing hub inbox files into "
-                      f"{config.inbox_dir() or '(AGENT_HISTORY_INBOX is not set)'}.")
+                      f"{target or '(AGENT_HISTORY_INBOX is not set)'}, and re-queue "
+                      "batches indexed after the backup was made.")
+                recorded = manifest.get("inbox")
+                if target and recorded and not args.inbox \
+                        and not backup._same_path(recorded, target):
+                    print(f"refused as it stands: the backup's inbox was {recorded}; "
+                          "pass --inbox <path> to restore its files elsewhere.")
             print("after restoring, `mcp serve` refuses to start until re-pairing is "
                   "confirmed (`agent-history backup confirm-pairing`).")
             return 0
-        before = backup.restore(path)
+        from pathlib import Path
+
+        inbox = Path(args.inbox).expanduser() if args.inbox else None
+        before = backup.restore(path, inbox=inbox)
         if before:
             print(f"backup of the replaced data: {before}")
         print("re-pairing required: re-issue (or check) MCP tokens and machine "
