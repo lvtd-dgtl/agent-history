@@ -61,6 +61,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -318,13 +319,45 @@ def _adopt(path: Path, like: Path, *, directory: bool) -> None:
     """Run as root (``sudo agent-history backup restore``), what restore
     creates would be root's and private, and the hub's shipper and indexer
     could not use it: give it ``like``'s owner, and for a directory its
-    mode."""
+    mode. The inbox is writable by its uploader, so nothing is followed:
+    the path is opened without following a symlink and changed through
+    that descriptor, and anything but a plain file or directory is left."""
     if not _as_root():
         return
     st = like.stat()
-    os.chown(path, st.st_uid, st.st_gid)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if directory:
-        path.chmod(st.st_mode & 0o7777)
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        print(f"warning: left the owner of {path} as it is ({exc})", file=sys.stderr)
+        return
+    try:
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+            return
+        os.fchown(fd, st.st_uid, st.st_gid)
+        if directory:
+            os.fchmod(fd, st.st_mode & 0o7777)
+    finally:
+        os.close(fd)
+
+
+def _copy_new(src: Path, dest: Path) -> bool:
+    """Copy into a directory others can write to (the hub inbox): create
+    ``dest`` only if nothing, not even a symlink, is there, and never write
+    through a link. False when something already is."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(dest, flags, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
+        shutil.copyfileobj(source, out)
+    shutil.copystat(src, dest, follow_symlinks=False)
+    return True
 
 
 def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
@@ -343,6 +376,9 @@ def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
         dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink()
                          and (base / d).resolve() not in skipped)
         target = dst / base.relative_to(src)
+        if like is not None and target.is_symlink():
+            dirs[:] = []  # never copy through a link someone put in the inbox
+            continue
         created = not target.exists()
         if chmod_existing or created:
             _private_dir(target)
@@ -352,10 +388,14 @@ def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
             if name.startswith(".") or name.endswith(".part") or (base / name).is_symlink():
                 continue
             dest = target / name
-            if only_missing and dest.exists():
+            if only_missing and os.path.lexists(dest):
                 continue
             try:
-                shutil.copy2(base / name, dest)
+                if like is not None:
+                    if not _copy_new(base / name, dest):
+                        continue
+                else:
+                    shutil.copy2(base / name, dest)
             except FileNotFoundError:
                 continue
             config.secure_file(dest)

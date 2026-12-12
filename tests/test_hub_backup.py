@@ -394,13 +394,34 @@ def test_restore_as_root_gives_created_inbox_dirs_the_inbox_owner(hub, fake_embe
     made = backup.snapshot("by hand", kind="manual")
     shutil.rmtree(hub / "laptop")  # the machine directory is gone
     hub.chmod(0o750)
-    owned = {}
+    owned = {}  # inode -> (uid, gid)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda p, uid, gid: owned.__setitem__(str(p), (uid, gid)))
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid:
+                        owned.__setitem__(os.fstat(fd).st_ino, (uid, gid)))
     backup.restore(made)
     st = hub.stat()
     machine = hub / "laptop"
-    assert owned[str(machine)] == (st.st_uid, st.st_gid)
+    assert owned[machine.stat().st_ino] == (st.st_uid, st.st_gid)
     assert machine.stat().st_mode & 0o7777 == 0o750
-    assert owned[str(machine / "b2.jsonl")] == (st.st_uid, st.st_gid)
-    assert str(hub) not in owned, "the existing inbox root is left alone"
+    assert owned[(machine / "b2.jsonl").stat().st_ino] == (st.st_uid, st.st_gid)
+    assert hub.stat().st_ino not in owned, "the existing inbox root is left alone"
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid"), reason="POSIX symlinks")
+def test_restore_never_writes_through_a_link_planted_in_the_inbox(hub, fake_embed,
+                                                                  tmp_path, monkeypatch):
+    import os
+    import shutil
+
+    seed_hub(hub, fake_embed)
+    made = backup.snapshot("by hand", kind="manual")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (hub / "laptop" / "b2.jsonl").unlink()
+    (hub / "laptop" / "b2.jsonl").symlink_to(outside / "written-by-root")
+    shutil.rmtree(hub / ".processed")
+    (hub / ".processed").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "fchown", lambda *a: None)
+    backup.restore(made)
+    assert list(outside.iterdir()) == [], "nothing written through either link"
