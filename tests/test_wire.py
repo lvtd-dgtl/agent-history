@@ -3,11 +3,13 @@
 Upload mode must accept and refuse exactly what SessionHull's gateway
 validator does (gateway/records.py at 111b055), so the gateway can import
 ours. The cases below are SessionHull's own (tests/test_m1_astra.py) plus
-edge cases; when the sessionhull repo is on this machine the same cases also
-run through its validator, read straight from git.
+edge cases, and they also run through SessionHull's validator: a pinned copy
+vendored in tests/data (checked by SHA-256), compared with the sessionhull
+repo itself when that is on this machine.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -163,15 +165,30 @@ def test_parse_batch_yields_records_for_the_token_machine():
 
 # ------------------------------------------------- parity with SessionHull
 
-def _sessionhull_validator():
-    """SessionHull's gateway/records.py at the pinned commit, loaded with a
-    stub for its only local import (tunnel.CAP), or None."""
+VENDORED = Path(__file__).parent / "data" / "sessionhull_gateway_records.py"
+VENDORED_SHA256 = "fc64be16d10f6f674edc8a7263c42b88c3c1206eeb63c3c7e715b1476daec01a"
+_HEADER_END = "# --- end of vendored header ---\n"
+
+
+def _vendored_source() -> str:
+    """The vendored copy's body: SessionHull's file byte for byte."""
+    text = VENDORED.read_text(encoding="utf-8")
+    return text[text.index(_HEADER_END) + len(_HEADER_END):]
+
+
+def _live_source() -> str | None:
+    """The same file read from a local sessionhull checkout, or None."""
     try:
-        source = subprocess.run(
+        return subprocess.run(
             ["git", "-C", str(SESSIONHULL), "show", f"{SESSIONHULL_REF}:gateway/records.py"],
             capture_output=True, text=True, timeout=20, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _load_validator(source: str):
+    """SessionHull's gateway/records.py, loaded with a stub for its only
+    local import (tunnel.CAP)."""
     package = types.ModuleType("_shull_gateway")
     package.__path__ = []
     tunnel = types.ModuleType("_shull_gateway.tunnel")
@@ -191,10 +208,30 @@ def _sessionhull_validator():
     return module
 
 
-@pytest.mark.skipif(_sessionhull_validator() is None,
+def _deeply_nested() -> bytes:
+    """A line whose text is nested far past Python's recursion limit."""
+    depth = sys.getrecursionlimit() * 20
+    return line() + (b'{"v":1,"text":' + b"[" * depth + b"]" * depth + b"}\n")
+
+
+def test_the_vendored_validator_is_the_pinned_commit():
+    source = _vendored_source()
+    assert hashlib.sha256(source.encode("utf-8")).hexdigest() == VENDORED_SHA256
+
+
+@pytest.mark.skipif(_live_source() is None,
                     reason="sessionhull repo (or its pinned commit) not on this machine")
+def test_the_vendored_validator_matches_the_sessionhull_repo():
+    assert _live_source() == _vendored_source()
+
+
+def test_a_deeply_nested_batch_is_refused():
+    with pytest.raises(wire.BatchError):
+        wire.validate_batch(_deeply_nested(), MACHINE)
+
+
 def test_same_verdicts_as_sessionhulls_validator():
-    theirs = _sessionhull_validator()
+    theirs = _load_validator(_vendored_source())
 
     def their_verdict(body, machine):
         try:
@@ -202,10 +239,13 @@ def test_same_verdicts_as_sessionhulls_validator():
             return True
         except (ValueError, OverflowError):  # its refusals (422 / 413)
             return False
+        except RecursionError:  # json.loads gave up on the nesting: refused too
+            return False
 
     cases = {**REFUSED, **ACCEPTED,
              "at cap": line(text="x" * (wire.MAX_BATCH_BYTES - len(line(text="")))),
-             "over cap": line(text="x" * (wire.MAX_BATCH_BYTES + 1 - len(line(text=""))))}
+             "over cap": line(text="x" * (wire.MAX_BATCH_BYTES + 1 - len(line(text="")))),
+             "deeply nested": _deeply_nested()}
     differ = []
     for name, body in cases.items():
         try:
