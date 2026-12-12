@@ -42,6 +42,8 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import config
+
 _KEYS = {"agents", "projects"}
 _OPTIONAL = {"version", "comment"}
 _DRIVE = re.compile(r"^[A-Za-z]:/")
@@ -73,9 +75,12 @@ def _clean(path: str) -> str:
 
 def own_homes() -> tuple[str, ...]:
     """This account's home directory, cleaned: ``~`` and, on Windows,
-    ``%USERPROFILE%``. Never anyone else's."""
+    ``%USERPROFILE%``. Never anyone else's. Elsewhere ``USERPROFILE`` is
+    ignored: a stray one (WSL interop, a copied environment) is not this
+    account's home and must not make ``~`` entries compare case-blind."""
     out: list[str] = []
-    for raw in (os.path.expanduser("~"), os.environ.get("USERPROFILE") or ""):
+    profile = (os.environ.get("USERPROFILE") or "") if config.WINDOWS else ""
+    for raw in (os.path.expanduser("~"), profile):
         if raw and raw != "~":
             home = _clean(raw)
             if len(home) > 1 and home not in out:
@@ -94,7 +99,11 @@ def normalise(path: str | None, homes: tuple[str, ...] | None = None) -> str:
             return "~" + out[len(home):]
     if out.startswith("~") and any(_DRIVE.match(h) for h in homes):
         # A home on a Windows drive is case-folded with its drive path, so
-        # a ``~`` policy entry for it must be too.
+        # a ``~`` policy entry for it must be too. Keyed to the home's form,
+        # not the platform: a path under a home that was not folded (a
+        # network-share profile) is not folded either, and the two forms
+        # must agree to match. own_homes() yields a drive home only on
+        # Windows.
         return out.casefold()
     return out
 

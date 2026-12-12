@@ -9,7 +9,7 @@ import sqlite3
 import pytest
 
 from agent_history import cli, config, index, policy, ship, store, sync
-from conftest import msg
+from conftest import msg, set_own_home
 from test_ship_http import TOKEN, _db, _lines, _token_file, ssh_landing  # noqa: F401
 import fakehub
 
@@ -33,10 +33,16 @@ def hub_no_policy(tmp_path, monkeypatch):
     hub.close()
 
 
+# Marks the denied project's record. Not a word that can turn up in a path:
+# macOS keeps temp dirs under /private/var, which the allowed record's origin
+# carries, so a marker like "private" would match an allowed record.
+DENIED = "zq7-denied-record-marker"
+
+
 def _two_projects(transcripts):
     transcripts("work", "s", [msg("user", "a record from the allowed project here",
                                   cwd="/work/app", session="w1")])
-    transcripts("secret", "s", [msg("user", "a record from the private project here",
+    transcripts("secret", "s", [msg("user", f"a record from the denied project {DENIED}",
                                     cwd="/secret/stuff", session="p1",
                                     timestamp="2026-01-01T00:00:05Z")])
 
@@ -62,7 +68,7 @@ def test_a_malformed_policy_is_refused(tmp_path, body, needle):
 
 def test_project_matching_is_by_directory_with_home_normalised(tmp_path, monkeypatch):
     # ~ is this account's own home only; other homes stay distinct.
-    monkeypatch.setenv("HOME", "/home/bob")
+    set_own_home(monkeypatch, "/home/bob")
     p = policy.load(_policy(tmp_path, agents=["claude-code", "codex"],
                             projects=["~/repos/app", "/srv/site/", "C:\\Work\\Proj"]))
     ok = [("/home/bob/repos/app", ""), ("/home/bob/repos/app/src", ""),
@@ -126,7 +132,8 @@ def test_preview_and_queue_apply_the_policy(transcripts, hub_no_policy, tmp_path
 
     assert cli.main(["ship", "--policy", str(path)]) == 0
     assert [r["cwd"] for r in hub_no_policy.records()] == ["/work/app"]
-    assert "private" not in json.dumps(hub_no_policy.records())
+    sent = json.dumps(hub_no_policy.records())
+    assert DENIED not in sent and "/secret" not in sent and '"p1"' not in sent
 
 
 def test_a_project_revoked_between_queue_and_retry_sends_zero_records(

@@ -121,6 +121,15 @@ def fake_embed(monkeypatch):
     return calls
 
 
+def set_own_home(monkeypatch, home: str) -> None:
+    """Make ``home`` this account's home for the ship policy, on every OS.
+    Setting HOME alone is not enough: on Windows ``expanduser`` reads
+    USERPROFILE, and the policy also adds USERPROFILE there."""
+    from agent_history import policy
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setattr(policy, "own_homes", lambda: (policy._clean(home),))
+
+
 def write_transcript(root: Path, project: str, name: str, messages: list[dict]) -> Path:
     """Write a Claude Code style JSONL transcript and return its path."""
     d = root / project

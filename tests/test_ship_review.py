@@ -12,7 +12,7 @@ import shutil
 import pytest
 
 from agent_history import cli, config, index, policy, ship, store, sync
-from conftest import msg
+from conftest import msg, set_own_home
 from test_ship_http import (TOKEN, _db, _lines, _three, _token_file,  # noqa: F401
                             http_hub, policy_file, ssh_landing)
 import fakehub
@@ -131,7 +131,7 @@ def test_a_broken_policy_stops_only_the_destinations_it_applies_to(
 # ----------------------------------------------- 2. no escaping the policy
 
 def test_dotdot_never_escapes_a_listed_project(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", "/home/me")
+    set_own_home(monkeypatch, "/home/me")
     p = policy.load(_policy(tmp_path, projects=["~/repos/app", "/srv/site"]))
     for cwd in ("/home/me/repos/app/../secret", "/home/me/repos/app/..",
                 "~/repos/app/../../other", "/srv/site/../etc", "C:\\srv\\site\\..\\x"):
@@ -142,7 +142,7 @@ def test_dotdot_never_escapes_a_listed_project(tmp_path, monkeypatch):
 
 
 def test_tilde_is_only_this_accounts_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", "/home/me")
+    set_own_home(monkeypatch, "/home/me")
     p = policy.load(_policy(tmp_path, projects=["~/repos/app"]))
     assert p.denies("claude-code", "/home/me/repos/app/x", "") is None
     for cwd in ("/home/claude-rc/repos/app", "/mnt/c/Users/Bob/repos/app/x",
@@ -424,7 +424,7 @@ def test_a_record_refused_as_invalid_is_not_judged_again(tmp_path):
 
 
 def test_paths_compare_in_nfc_and_keep_network_shares_apart(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", "/home/bob")
+    set_own_home(monkeypatch, "/home/bob")
     p = policy.load(_policy(tmp_path, projects=["~/Caf\u00e9", "\\\\server\\share"]))
     assert p.denies("claude-code", "/home/bob/Cafe\u0301/x", "") is None   # NFD on disk
     assert p.denies("claude-code", "\\\\server\\share\\proj", "") is None
@@ -438,3 +438,38 @@ def test_a_tilde_entry_matches_a_windows_home_in_any_case():
     entry = policy.normalise("~/Repos/App", homes)
     assert policy.normalise("C:\\Users\\Bob\\Repos\\App\\src", homes).startswith(entry)
     assert entry == "~/repos/app"
+
+
+def test_a_windows_home_policy_matches_in_any_case(tmp_path, monkeypatch):
+    """The rule as it runs on Windows, checked on every OS: home
+    C:\\Users\\Bob, entry ~/Repos/App, a cwd in other letter case."""
+    set_own_home(monkeypatch, "C:\\Users\\Bob")
+    p = policy.load(_policy(tmp_path, projects=["~/Repos/App", "\\\\server\\share"]))
+    assert p.denies("claude-code", "C:\\Users\\bob\\repos\\app\\src", "") is None
+    assert p.denies("claude-code", "c:/USERS/BOB/Repos/App", "") is None
+    assert p.denies("claude-code", "C:\\Users\\bob\\repos\\app2", "") == "project"
+    assert p.denies("claude-code", "C:\\Users\\alice\\repos\\app", "") == "project"
+    assert p.denies("claude-code", "\\\\server\\share\\proj", "") is None
+    assert p.denies("claude-code", "/server/share/proj", "") == "project"
+
+
+def test_userprofile_is_not_a_home_off_windows(tmp_path, monkeypatch):
+    """A stray USERPROFILE on Linux or macOS (WSL interop, a copied
+    environment) is not this account's home, and must not make ``~``
+    entries compare case-blind."""
+    monkeypatch.setattr(config, "WINDOWS", False)
+    monkeypatch.setattr(policy.os.path, "expanduser",
+                        lambda p: "/home/bob" + p[1:] if p.startswith("~") else p)
+    monkeypatch.setenv("USERPROFILE", "C:\\Users\\Bob")
+    assert policy.own_homes() == ("/home/bob",)
+    p = policy.load(_policy(tmp_path, projects=["~/Repos/App"]))
+    assert p.denies("claude-code", "/home/bob/Repos/App/src", "") is None
+    assert p.denies("claude-code", "/home/bob/repos/app/src", "") == "project"
+    assert p.denies("claude-code", "C:\\Users\\Bob\\Repos\\App", "") == "project"
+
+
+def test_userprofile_is_a_home_on_windows(monkeypatch):
+    monkeypatch.setattr(config, "WINDOWS", True)
+    monkeypatch.setattr(policy.os.path, "expanduser", lambda p: p)
+    monkeypatch.setenv("USERPROFILE", "C:\\Users\\Bob")
+    assert policy.own_homes() == ("c:/users/bob",)
