@@ -37,12 +37,15 @@ recording a vector format this version does not write, or a backup holding
 an inbox when no inbox is configured or the configured one is not the
 backup's (``--inbox`` names where its files go instead). It puts missing
 inbox files back (pending batches are indexed on the next run), moves
-batches indexed after the backup out of ``.processed`` to be indexed again,
-never restores the token file, and then marks the data home as needing
-re-pairing: on a hub or over HTTP ``mcp serve`` refuses to start until an
-operator has re-issued or checked the tokens and machine pairings and run
-``agent-history backup confirm-pairing`` (local stdio serving only warns).
-Run as root, what it creates in the inbox takes the inbox's owner.
+batches, notes and facts indexed after the backup out of ``.processed`` to
+be indexed again, never restores the token file, and then marks the data
+home as needing re-pairing: on a hub or over HTTP ``mcp serve`` refuses to
+start until an operator has re-issued or checked the tokens and machine
+pairings and run ``agent-history backup confirm-pairing`` (local stdio
+serving only warns). The inbox is writable by its uploader while restore
+runs, often as root: every write there goes through directory descriptors
+opened without following links, a link met anywhere is skipped and named,
+and what restore creates takes the inbox's owner (see ``_Inbox``).
 
 If a backup cannot be made (no space, unreadable store) the operation that
 asked for it does not run: losing the safety net is never silent. Set
@@ -311,64 +314,14 @@ def _copy_db(src: Path, dst: Path) -> None:
     config.secure_file(dst)
 
 
-def _as_root() -> bool:
-    return hasattr(os, "geteuid") and os.geteuid() == 0
-
-
-def _adopt(path: Path, like: Path, *, directory: bool) -> None:
-    """Run as root (``sudo agent-history backup restore``), what restore
-    creates would be root's and private, and the hub's shipper and indexer
-    could not use it: give it ``like``'s owner, and for a directory its
-    mode. The inbox is writable by its uploader, so nothing is followed:
-    the path is opened without following a symlink and changed through
-    that descriptor, and anything but a plain file or directory is left."""
-    if not _as_root():
-        return
-    st = like.stat()
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    if directory:
-        flags |= getattr(os, "O_DIRECTORY", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        print(f"warning: left the owner of {path} as it is ({exc})", file=sys.stderr)
-        return
-    try:
-        mode = os.fstat(fd).st_mode
-        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
-            return
-        os.fchown(fd, st.st_uid, st.st_gid)
-        if directory:
-            os.fchmod(fd, st.st_mode & 0o7777)
-    finally:
-        os.close(fd)
-
-
-def _copy_new(src: Path, dest: Path) -> bool:
-    """Copy into a directory others can write to (the hub inbox): create
-    ``dest`` only if nothing, not even a symlink, is there, and never write
-    through a link. False when something already is."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) \
-        | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(dest, flags, 0o600)
-    except FileExistsError:
-        return False
-    with os.fdopen(fd, "wb") as out, open(src, "rb") as source:
-        shutil.copyfileobj(source, out)
-    shutil.copystat(src, dest, follow_symlinks=False)
-    return True
-
-
 def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
-               skip: tuple[Path, ...] = (), chmod_existing: bool = True,
-               like: Path | None = None) -> int:
-    """Copy a queue directory file by file. Files can be uploaded and removed
+               skip: tuple[Path, ...] = ()) -> int:
+    """Copy a queue directory file by file into a directory only this user
+    writes to (a backup, the data home's outboxes); restore writes into a
+    hub inbox through ``_Inbox`` instead. Files can be uploaded and removed
     while this runs; those, partial (hidden or ``.part``) files and symlinks
     are skipped, as are the directories in ``skip`` (a backup root inside
-    it, the ``.processed`` archive). With ``like``, what is created takes
-    its owner when running as root (see ``_adopt``). Returns how many files
-    were copied."""
+    it, the ``.processed`` archive). Returns how many files were copied."""
     copied = 0
     skipped = {p.resolve() for p in skip}
     for folder, dirs, files in os.walk(src):
@@ -376,14 +329,7 @@ def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
         dirs[:] = sorted(d for d in dirs if not (base / d).is_symlink()
                          and (base / d).resolve() not in skipped)
         target = dst / base.relative_to(src)
-        if like is not None and target.is_symlink():
-            dirs[:] = []  # never copy through a link someone put in the inbox
-            continue
-        created = not target.exists()
-        if chmod_existing or created:
-            _private_dir(target)
-            if created and like is not None:
-                _adopt(target, like, directory=True)
+        _private_dir(target)
         for name in sorted(files):
             if name.startswith(".") or name.endswith(".part") or (base / name).is_symlink():
                 continue
@@ -391,16 +337,10 @@ def _copy_tree(src: Path, dst: Path, *, only_missing: bool = False,
             if only_missing and os.path.lexists(dest):
                 continue
             try:
-                if like is not None:
-                    if not _copy_new(base / name, dest):
-                        continue
-                else:
-                    shutil.copy2(base / name, dest)
+                shutil.copy2(base / name, dest)
             except FileNotFoundError:
                 continue
             config.secure_file(dest)
-            if like is not None:
-                _adopt(dest, like, directory=False)
             copied += 1
     return copied
 
@@ -465,38 +405,356 @@ def _processed_names(manifest: dict) -> set[str]:
 
 
 _MACHINE_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # as the inbox reader's
+_RECORD_DIRS = ("notes", "facts")  # notes.NOTES_DIR, facts.FACTS_DIR
 
 
-def _requeue_newer(inbox: Path, known: set[str]) -> int:
-    """Move batches in ``.processed/<machine>/`` that the backup did not
-    know back to ``<machine>/``, where the indexer reads them again."""
-    archive = inbox / PROCESSED
-    if not archive.is_dir() or archive.is_symlink():
-        return 0
-    moved = 0
-    for machine in sorted(archive.iterdir()):
-        if not (_MACHINE_DIR.match(machine.name) and machine.is_dir()
-                and not machine.is_symlink()):
-            continue
-        for batch in sorted(machine.iterdir()):
-            if (batch.name.startswith(".") or not batch.is_file() or batch.is_symlink()
-                    or f"{machine.name}/{batch.name}" in known):
+def _known_names(manifest: dict) -> set[str]:
+    """Inbox files the backup knew, by path relative to the inbox and to
+    ``.processed`` alike (``<machine>/<batch>``, ``<machine>/notes/<file>``):
+    what its archive held, and what was still pending in it. A batch pending
+    at backup time and indexed since is put back by the copy of the
+    backup's inbox, so re-queueing its archived copy as well would queue it
+    twice."""
+    prefix, archived = f"{INBOX}/", f"{INBOX}/{PROCESSED}/"
+    pending = {rel[len(prefix):] for rel in manifest.get("contents") or {}
+               if rel.startswith(prefix) and not rel.startswith(archived)}
+    return _processed_names(manifest) | pending
+
+
+def _as_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+_FD_WALK = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+            and {os.open, os.mkdir, os.rename, os.stat} <= os.supports_dir_fd
+            and {os.listdir, os.utime} <= os.supports_fd)
+
+
+class _Inbox:
+    """Restore's writes into a hub inbox. Restore runs as root, and the
+    inbox's uploader (another user) can write there meanwhile, so any name
+    below its root may be a symlink, planted before or swapped in between a
+    check and a use. Everything below the root is reached through directory
+    descriptors opened without following a link, and created, changed and
+    moved relative to them: a link met anywhere is skipped and named, never
+    followed. Mode and owner are set through the descriptor of what was
+    created. Run as root, what is created takes the inbox root's owner, and
+    directories its mode, so the shipper and indexer can use them.
+
+    Problems are printed, not raised: the stores are written by then.
+    Without descriptor-relative calls (Windows) the same steps go by path,
+    checking each name for a link first; no root restore runs there."""
+
+    _DIR = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0))
+    _NEW = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.problems = 0
+        self.root = None
+        self.like: os.stat_result | None = None
+
+    # -- primitives: a directory handle is a descriptor, or a Path without them
+
+    def _open(self, parent, name: str):
+        if _FD_WALK:
+            return os.open(name, self._DIR, dir_fd=parent)
+        st = os.lstat(parent / name)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(40, "is a symbolic link", str(parent / name))
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(20, "not a directory", str(parent / name))
+        return parent / name
+
+    def _close(self, handle) -> None:
+        if _FD_WALK and handle is not None:
+            os.close(handle)
+
+    def _lstat(self, parent, name: str) -> os.stat_result | None:
+        try:
+            if _FD_WALK:
+                return os.stat(name, dir_fd=parent, follow_symlinks=False)
+            return os.lstat(parent / name)
+        except FileNotFoundError:
+            return None
+
+    def _list(self, handle) -> list[str]:
+        return sorted(os.listdir(handle))
+
+    def _mkdir(self, parent, name: str) -> None:
+        if _FD_WALK:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        else:
+            os.mkdir(parent / name, 0o700)
+
+    def _create(self, parent, name: str) -> int:
+        if _FD_WALK:
+            return os.open(name, self._NEW, 0o600, dir_fd=parent)
+        return os.open(parent / name, self._NEW, 0o600)
+
+    def _rename(self, src_dir, src: str, dst_dir, dst: str) -> None:
+        if _FD_WALK:
+            os.rename(src, dst, src_dir_fd=src_dir, dst_dir_fd=dst_dir)
+        else:
+            os.rename(src_dir / src, dst_dir / dst)
+
+    # -- reporting
+
+    def _skip(self, rel: str, why: str) -> None:
+        self.problems += 1
+        print(f"warning: inbox: skipped {self.path / rel}: {why}", file=sys.stderr)
+
+    def _why(self, parent, name: str, exc: OSError) -> str:
+        try:
+            st = self._lstat(parent, name)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            return "it is a symbolic link (not followed)"
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            return "it is not a directory"
+        return f"{exc.strerror or exc}"
+
+    # -- ownership and modes, through descriptors
+
+    def _settle(self, fd: int, *, directory: bool) -> None:
+        """A new file or directory: private, or the inbox root's owner (and
+        for a directory its mode) when run as root."""
+        if config.WINDOWS:
+            return
+        if _as_root() and self.like is not None:
+            os.fchown(fd, self.like.st_uid, self.like.st_gid)
+            os.fchmod(fd, (self.like.st_mode & 0o7777) if directory else 0o600)
+        else:
+            os.fchmod(fd, 0o700 if directory else 0o600)
+
+    # -- steps
+
+    def open(self) -> bool:
+        """Open (creating when missing) the inbox root, never through a link."""
+        like = self.path
+        while not os.path.lexists(like) and like != like.parent:
+            like = like.parent
+        created = like != self.path
+        try:
+            if created:
+                self.path.mkdir(parents=True, exist_ok=True)
+            if _FD_WALK:
+                self.root = os.open(self.path, self._DIR)
+            else:
+                self.root = self._open(self.path.parent, self.path.name)
+        except OSError as exc:
+            self._skip("", "it is a symbolic link (not followed)" if self.path.is_symlink()
+                       else str(exc.strerror or exc))
+            return False
+        if _FD_WALK:
+            self.like = os.stat(like) if created else os.fstat(self.root)
+            if created:
+                self._settle(self.root, directory=True)
+        return True
+
+    def close(self) -> None:
+        self._close(self.root)
+        self.root = None
+
+    def subdir(self, parent, name: str, rel: str, *, create: bool):
+        """A handle on directory ``name`` in ``parent``, made when missing and
+        ``create``; None when it is missing, a link or not a directory."""
+        for _attempt in range(2):
+            try:
+                return self._open(parent, name)
+            except FileNotFoundError:
+                if not create:
+                    return None
+            except OSError as exc:
+                why = self._why(parent, name, exc)
+                if create or "symbolic link" in why:
+                    self._skip(rel, why)
+                return None
+            try:
+                self._mkdir(parent, name)
+            except FileExistsError:
+                continue  # made meanwhile: look again
+            try:
+                handle = self._open(parent, name)
+            except OSError as exc:
+                self._skip(rel, self._why(parent, name, exc))
+                return None
+            if _FD_WALK:
+                self._settle(handle, directory=True)
+            return handle
+        self._skip(rel, "it keeps changing")
+        return None
+
+    def copy_file(self, src: Path, parent, name: str, rel: str) -> bool:
+        """Create ``name`` only if nothing, not even a link, is there."""
+        try:
+            source = open(src, "rb")
+        except FileNotFoundError:
+            return False
+        with source:
+            try:
+                fd = self._create(parent, name)
+            except FileExistsError:
+                return False
+            except OSError as exc:
+                self._skip(rel, self._why(parent, name, exc))
+                return False
+            try:
+                with os.fdopen(os.dup(fd), "wb") as out:
+                    shutil.copyfileobj(source, out)
+                st = os.fstat(source.fileno())
+                if _FD_WALK:
+                    os.utime(fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    self._settle(fd, directory=False)
+            finally:
+                os.close(fd)
+            if not _FD_WALK:
+                os.utime(parent / name, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return True
+
+    def restore_tree(self, src: Path, parent=None, rel: str = "") -> int:
+        """Put back what the backup's inbox ``src`` holds and the live one
+        lacks. Existing directories keep their modes (the uploader may need
+        them). Returns how many files were created."""
+        parent = self.root if parent is None else parent
+        copied = 0
+        with os.scandir(src) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            sub = f"{rel}/{entry.name}" if rel else entry.name
+            if entry.is_symlink():
                 continue
-            pending = inbox / machine.name
-            if not pending.exists():
-                pending.mkdir(parents=True)
-                _adopt(pending, inbox, directory=True)
-            # The reader takes *.jsonl only; a second copy archived as
-            # "b.jsonl.1" goes back under a name it reads.
-            stem = batch.name[:-len(".jsonl")] if batch.name.endswith(".jsonl") \
-                else batch.name
-            destination, n = pending / f"{stem}.jsonl", 0
-            while destination.exists():
-                n += 1
-                destination = pending / f"{stem}.requeued-{n}.jsonl"
-            os.replace(batch, destination)
-            moved += 1
-    return moved
+            if entry.is_dir(follow_symlinks=False):
+                child = self.subdir(parent, entry.name, sub, create=True)
+                if child is None:
+                    continue
+                try:
+                    copied += self.restore_tree(Path(entry.path), child, sub)
+                finally:
+                    self._close(child)
+            elif (entry.is_file(follow_symlinks=False) and not entry.name.startswith(".")
+                  and not entry.name.endswith(".part")):
+                copied += self.copy_file(Path(entry.path), parent, entry.name, sub)
+        return copied
+
+    def requeue(self, known: set[str]) -> tuple[int, int]:
+        """Move what ``.processed/<machine>/`` (batches) and its ``notes/``
+        and ``facts/`` hold that the backup did not know back to
+        ``<machine>/`` (and its ``notes/``, ``facts/``), where the hub reads
+        them again. Returns (batches, note and fact files) moved."""
+        batches = records = 0
+        archive = self.subdir(self.root, PROCESSED, PROCESSED, create=False)
+        if archive is None:
+            return 0, 0
+        try:
+            for machine in self._list(archive):
+                if not _MACHINE_DIR.match(machine):
+                    continue
+                st = self._lstat(archive, machine)
+                if st is None or not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    continue
+                mdir = self.subdir(archive, machine, f"{PROCESSED}/{machine}", create=False)
+                if mdir is None:
+                    continue
+                try:
+                    batches += self._requeue_dir(mdir, machine, None, known)
+                    for kind in _RECORD_DIRS:
+                        kdir = self.subdir(mdir, kind, f"{PROCESSED}/{machine}/{kind}",
+                                           create=False)
+                        if kdir is None:
+                            continue
+                        try:
+                            records += self._requeue_dir(kdir, machine, kind, known)
+                        finally:
+                            self._close(kdir)
+                finally:
+                    self._close(mdir)
+        finally:
+            self._close(archive)
+        return batches, records
+
+    def _requeue_dir(self, src, machine: str, kind: str | None, known: set[str]) -> int:
+        where = f"{machine}/{kind}" if kind else machine
+        names = []
+        for name in self._list(src):
+            if name.startswith(".") or f"{where}/{name}" in known:
+                continue
+            st = self._lstat(src, name)
+            if st is not None and stat.S_ISREG(st.st_mode):
+                names.append(name)
+        if not names:
+            return 0
+        pending = self.subdir(self.root, machine, machine, create=True)
+        if pending is not None and kind:
+            outer, pending = pending, None
+            try:
+                pending = self.subdir(outer, kind, where, create=True)
+            finally:
+                self._close(outer)
+        if pending is None:
+            print(f"warning: inbox: left {len(names)} file(s) in "
+                  f"{self.path / PROCESSED / where} that the restored stores lack; "
+                  f"move them to {self.path / where} by hand once it is a plain "
+                  "directory", file=sys.stderr)
+            return 0
+        moved = 0
+        try:
+            for name in names:
+                # The readers take *.jsonl only; a second copy archived as
+                # "b.jsonl.1" goes back under a name they read.
+                stem = name[:-len(".jsonl")] if name.endswith(".jsonl") else name
+                target, n = f"{stem}.jsonl", 0
+                while self._lstat(pending, target) is not None:
+                    n += 1
+                    target = f"{stem}.requeued-{n}.jsonl"
+                try:
+                    self._rename(src, name, pending, target)
+                except OSError as exc:
+                    self._skip(f"{PROCESSED}/{where}/{name}", str(exc.strerror or exc))
+                    continue
+                moved += 1
+        finally:
+            self._close(pending)
+        return moved
+
+
+def _restore_inbox(backed_up: Path, inbox: Path, known: set[str]) -> None:
+    """Put a backup's inbox files back and re-queue what was indexed since
+    (see ``_Inbox``). Never raises OSError: the stores are restored by now,
+    and that restore stands whatever the inbox holds."""
+    writer = _Inbox(inbox)
+    try:
+        if not writer.open():
+            print("warning: inbox: nothing put back or re-queued", file=sys.stderr)
+            return
+        restored = writer.restore_tree(backed_up)
+        print(f"inbox: put back {restored} file(s) into {inbox}", file=sys.stderr)
+        batches, records = writer.requeue(known)
+        print(f"inbox: re-queued {batches} batch(es) and {records} note/fact file(s) "
+              "indexed after the backup was made", file=sys.stderr)
+    except OSError as exc:
+        writer.problems += 1
+        print(f"warning: inbox: stopped part-way ({exc}); the stores are restored",
+              file=sys.stderr)
+    finally:
+        writer.close()
+    if writer.problems:
+        print(f"warning: inbox: {writer.problems} problem(s) above; check {inbox} "
+              "for links or files someone else put there", file=sys.stderr)
+
+
+def _check_inbox_root(inbox: Path) -> None:
+    """Before anything is written: the inbox itself must be a directory, or
+    not exist yet. Raises BackupError."""
+    if inbox.is_symlink():
+        raise BackupError(f"the inbox {inbox} is a symbolic link; point "
+                          "AGENT_HISTORY_INBOX (or --inbox) at the real directory. "
+                          "Nothing was restored.")
+    if inbox.exists() and not inbox.is_dir():
+        raise BackupError(f"the inbox {inbox} is not a directory. Nothing was restored.")
 
 
 def _hub_inbox() -> Path | None:
@@ -1105,10 +1363,12 @@ def restore(path: Path, *, inbox: Path | None = None) -> Path | None:
     nowhere to go: none configured, or a different one from the backup's
     and no ``inbox`` given to say where its files go.
 
-    Batches that arrived after the backup and were already indexed (moved
-    to ``.processed``) are not in the restored index: they are moved back
-    into the inbox to be indexed again (content-hash dedup makes a repeat
-    free)."""
+    Batches, notes and facts that arrived after the backup and were already
+    indexed (moved to ``.processed``) are not in the restored stores: they
+    are moved back into the inbox to be indexed again (batches dedup by
+    content hash, notes by id and content hash, facts by id, so a repeat is
+    free). Once the stores are written, a problem in the inbox (a link
+    someone put there, say) is reported and skipped, never raised."""
     from .trigger import _exclusive
 
     with _exclusive(config.lock_path(), timeout=LOCK_TIMEOUT) as held:
@@ -1127,6 +1387,8 @@ def restore(path: Path, *, inbox: Path | None = None) -> Path | None:
                                   + "\n  ".join(problems))
             extras = manifest.get("extras", [])
             inbox = _inbox_target(manifest, inbox)
+            if INBOX in extras and inbox is not None:
+                _check_inbox_root(inbox)
             before = (_snapshot("before restoring " + path.name, kind="manual",
                                 label=f"pre-restore-{path.name}") if stores() else None)
             try:
@@ -1158,16 +1420,7 @@ def restore(path: Path, *, inbox: Path | None = None) -> Path | None:
                 if INBOX in extras and (path / INBOX).is_dir():
                     # Missing files only, and the live inbox's own directory
                     # modes left alone (its uploader may need them).
-                    like = inbox  # its owner, for what is created (see _adopt)
-                    while not like.exists() and like != like.parent:
-                        like = like.parent
-                    restored = _copy_tree(path / INBOX, inbox, only_missing=True,
-                                          chmod_existing=False, like=like)
-                    print(f"inbox: put back {restored} file(s) into {inbox}",
-                          file=sys.stderr)
-                    requeued = _requeue_newer(inbox, _processed_names(manifest))
-                    print(f"inbox: re-queued {requeued} batch(es) indexed after the "
-                          "backup was made", file=sys.stderr)
+                    _restore_inbox(path / INBOX, inbox, _known_names(manifest))
                 _mark_pairing(path)
             except _FAILURES as exc:
                 raise BackupError(

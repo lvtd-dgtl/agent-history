@@ -146,6 +146,21 @@ they have no corresponding tags.
   format this version does not write. It puts back missing inbox files only.
 - `backup restore` never restores the MCP token file, which would revive
   revoked or rotated tokens; the backup keeps a copy to restore by hand.
+- `backup restore` also re-queues notes and facts archived under
+  `.processed/<machine>/notes|facts/` after the backup, so the restored
+  notes and facts stores get them back on the next run (they dedup by id).
+  A fact that reached the hub after that backup and was then removed with
+  `fact forget` comes back with it (forget does not touch `.processed`), as
+  restoring the store brings back anything forgotten that the backup holds;
+  forget it again after restoring. Scrubbed notes come back scrubbed.
+- `backup restore` writes into the inbox only through directory
+  descriptors opened without following links (the shipper can write there
+  while a root restore runs). A link anywhere below the inbox, such as a
+  symlinked `inbox/<machine>`, is skipped and named in a warning instead of
+  being followed, and it no longer fails the restore after the stores are
+  written; what was left in `.processed` is listed. An inbox root that is
+  itself a symlink is refused before anything is written. A batch pending
+  at backup time and indexed since is no longer queued twice.
 
 ## [0.21.1] — 2026-12-11
 
