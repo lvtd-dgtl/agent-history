@@ -832,6 +832,16 @@ $ agent-history ship --status               # waiting, held and received, per de
   name; `doctor` prints it), which is also what `shull machine add` defaults
   to: add the machine under that same id. A `422` is held like any refusal,
   and `ship --status` / `doctor` say "machine mismatch?" beside it.
+- **Transcripts only, and only what the hub accepts.** An http hub
+  (SessionHull M1) refuses a whole batch for one bad line, so nothing it
+  would refuse is queued for it, whatever the policy allows: no `fact`,
+  `note` or `job` records (even with `"agents": ["*"]`), `cwd` and `origin`
+  always strings (`""` when unknown), a known role, non-blank agent and text,
+  no `\x1f` in agent, session id or origin, a canonical `session_uid`, and
+  strict UTF-8. Such a record is counted in the run's output, recorded as
+  refused (`ship --status`), and re-checked on later runs; batches already
+  waiting are cleaned the same way before they are sent. The rsync hub's
+  lines are unchanged.
 - **Oversized records.** A record whose line alone is over 1 MiB is refused
   for an http destination (counted in the run's output and in `--status`,
   never split, never sent); the rest still ship. The rsync hub has no such

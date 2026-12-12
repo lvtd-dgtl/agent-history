@@ -24,6 +24,10 @@ they have no corresponding tags.
   lines, and a single line still refused is set aside and never collected
   again. A batch gone from an http outbox without a receipt is collected
   again, never counted as shipped.
+  An http batch holds only lines the hub's FORMAT 1 validator accepts:
+  transcripts only (never fact, note or job records, whatever the policy),
+  `cwd`/`origin` always strings; anything else is recorded as refused and
+  never poisons a batch.
 - **Per-destination ship state.** Each destination has its own outbox and
   state (`outbox-<name>/`, `ship-<name>.db`, both in backups), so a second
   hub gets its own copy. The rsync destination keeps `outbox/` and
