@@ -207,7 +207,6 @@ def _checked(item) -> dict | None:
             return None
         if not math.isfinite(number):
             return None
-        row[name] = number
     if "sidechain" in row and row["sidechain"] is not None \
             and not isinstance(row["sidechain"], bool):
         return None

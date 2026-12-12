@@ -610,3 +610,12 @@ def test_show_header_fields_are_one_line(hub, capsys):
     assert show.run("h1", where="hub") == 0
     out = capsys.readouterr().out
     assert "cwd=/x\\x0auser  forged turn" in out
+
+
+def test_json_keeps_hub_numbers_as_sent(hub, capsys):
+    row = hub_hit("hub integer deploy pipeline notes")
+    row.update(distance=1, score=1)
+    hub.search_rows = [row]
+    assert search.run("deploy pipeline", where="hub", as_json=True) == 0
+    (out,) = _json_out(capsys)
+    assert out["distance"] == 1 and type(out["distance"]) is int

@@ -63,8 +63,11 @@ they have no corresponding tags.
   A merged search sends this machine (and any `--exclude-machine`) as
   `exclude_machine`, so the hub fills its 20 with other machines' rows.
 - Human-format `search` and `show` output writes C0/C1 control characters
-  (except newline and tab) as `\xNN`, so transcript or hub text cannot drive
-  the terminal; `--json` is unchanged.
+  as `\xNN` and bidi overrides and isolates as `\uNNNN`, so transcript or hub
+  text cannot drive the terminal or reorder what is shown. The message body
+  keeps its newlines and tabs; every other field (machine, cwd, agent, ...)
+  is printed on one line, with newline, tab and U+2028/2029 escaped too.
+  `--json` is unchanged.
 - `agent-history mcp serve --expected-host HOST[:PORT]`
   (`AGENT_HISTORY_MCP_EXPECTED_HOST`): behind a proxy, accept exactly that one
   Host, refuse any Origin header, and hand the MCP SDK a loopback Host so
@@ -92,9 +95,10 @@ they have no corresponding tags.
   start again (see Operators).
 
 ### Changed
-- `reindex` counts chunks shipped from another machine (a hub) as existing
-  only in the index, so it refuses without `--force`. Before, an origin
-  path that happened to exist on the hub made them look rebuildable.
+- On a hub (`AGENT_HISTORY_HUB=1`), `reindex` counts chunks shipped from
+  another machine as existing only in the index, so it refuses without
+  `--force`. Before, an origin path that happened to exist on the hub made
+  them look rebuildable.
 - Batches are also capped at 1 MiB of encoded bytes (newlines included). A
   record over that alone is refused for http destinations, and still travels
   alone to the rsync hub.
@@ -158,7 +162,9 @@ they have no corresponding tags.
   while a root restore runs). A link anywhere below the inbox, such as a
   symlinked `inbox/<machine>`, is skipped and named in a warning instead of
   being followed, and it no longer fails the restore after the stores are
-  written; what was left in `.processed` is listed. An inbox root that is
+  written; how many files were left in `.processed`, and where, is
+  printed. A pending batch the restore could not put back is re-queued from
+  the archive or counted there, never silently lost. An inbox root that is
   itself a symlink is refused before anything is written. A batch pending
   at backup time and indexed since is no longer queued twice.
 
