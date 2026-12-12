@@ -63,6 +63,40 @@ TOOL_SCOPE = {"history_recall": "read", "history_show": "read",
               "history_fact": "write", "history_fact_get": "read"}
 NOTES_OPTIONS = ("exclude", "include", "only")
 
+# What `initialize` tells a client. A caller that holds write scope gets the
+# full text, exactly as before scopes shaped it; a read-only caller is told
+# nothing about tools it cannot use.
+INSTRUCTIONS = (
+    "Search and add to the user's history of AI conversations (Claude Code, "
+    "claude.ai, other agents, every machine). Use history_recall when past "
+    "context would help, history_show to read around a hit, and history_record "
+    "to save decisions, findings and links at milestones and when a chat wraps "
+    "up. history_note adds a session note (a summary with a link to its "
+    "source), kept apart from transcripts. Records and notes are append-only "
+    "and secrets are redacted before storage. history_fact keeps the current "
+    "value of a thing (a host, a default, where something lives) with its "
+    "history; history_fact_get reads it, and history_recall shows matching "
+    "facts first. Hits a newer hit appears to replace carry a warning."
+)
+READ_INSTRUCTIONS = (
+    "Search the user's history of AI conversations (Claude Code, claude.ai, "
+    "other agents, every machine). This connection is read-only. Use "
+    "history_recall when past context would help and history_show to read "
+    "around a hit. history_fact_get reads curated facts (the current value of "
+    "a host, a default, where something lives), and history_recall shows "
+    "matching facts first. Hits a newer hit appears to replace carry a warning."
+)
+NO_TOOLS_INSTRUCTIONS = "This token opens no history tools."
+
+
+def instructions_for(identity: Identity | None) -> str:
+    scopes = identity.scopes if identity else frozenset()
+    if "write" in scopes:
+        return INSTRUCTIONS
+    if "read" in scopes:
+        return READ_INSTRUCTIONS
+    return NO_TOOLS_INSTRUCTIONS
+
 _CHAT_URL = re.compile(
     r"^https://claude\.ai/(?:chat|project/[0-9a-f-]+/chat)/([0-9a-f]{8}-[0-9a-f]{4}-"
     r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#].*)?$")
@@ -721,12 +755,18 @@ class Gate:
         return identity
 
     async def middleware(self, ctx, call_next):
-        """List only the tools this caller's token may use. Calls are checked
-        again inside each tool, so knowing a hidden name gets nothing."""
-        if getattr(ctx, "method", None) != "tools/list":
+        """List only the tools this caller's token may use, and describe only
+        those in the instructions. Calls are checked again inside each tool,
+        so knowing a hidden name gets nothing."""
+        method = getattr(ctx, "method", None)
+        if method not in ("tools/list", "initialize", "server/discover"):
             return await call_next(ctx)
         identity = self.identity(_headers_of(ctx))
         result = await call_next(ctx)
+        if method != "tools/list":
+            if isinstance(result, dict) and "instructions" in result:
+                result = {**result, "instructions": instructions_for(identity)}
+            return result
         if isinstance(result, dict) and isinstance(result.get("tools"), list):
             allowed = identity.scopes if identity else frozenset()
             result = {**result, "tools": [
@@ -765,10 +805,16 @@ class BearerFrontDoor:
                 return await _plain(send, 200, b"ok\n")
             headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                        for k, v in scope.get("headers", [])}
-            if self.gate.from_headers(headers) is None:
+            identity = self.gate.from_headers(headers)
+            if identity is None:
                 return await _plain(send, 401, b'{"error":"unauthorized"}\n',
                                     content_type=b"application/json",
                                     extra=[(b"www-authenticate", b"Bearer")])
+            if not identity.uses_mcp:
+                # An ingest-only token is a real identity, but MCP is not its
+                # route: refused here, before the SDK sees the request.
+                return await _plain(send, 403, b'{"error":"forbidden"}\n',
+                                    content_type=b"application/json")
         await self.app(scope, receive, send)
 
 
@@ -824,6 +870,10 @@ def serve(*, transport: str = "http", host: str = "127.0.0.1", port: int = 8765,
         identity = tokens.authenticate(token)
         if identity is None:
             print("error: stdio needs AGENT_HISTORY_MCP_TOKEN set to a valid token",
+                  file=sys.stderr)
+            return 1
+        if not identity.uses_mcp:
+            print("error: this token has no read or write scope, so no MCP tools",
                   file=sys.stderr)
             return 1
         from .mcp_app import build_server

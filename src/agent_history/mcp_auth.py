@@ -10,8 +10,11 @@ file that must be ``0600`` and owned by the user running the server:
        "machine": "claude-ai"}
     ]}
 
-- ``scope``: ``read`` (``history_recall``, ``history_show``) and/or ``write``
-  (``history_record``). A write token cannot read and a read token cannot write.
+- ``scope``: ``read`` (``history_recall``, ``history_show``, ``history_fact_get``)
+  and/or ``write`` (``history_record``, ``history_note``, ``history_fact``). A
+  write token cannot read and a read token cannot write. ``ingest`` is a
+  separate privilege for batch upload: it opens no MCP tool at all, and the
+  HTTP front door refuses a token that has only ``ingest`` (403).
 - ``tenant``: the one tenant index this token opens (``null`` on a hub without
   tenants). Never taken from the request.
 - ``machine``: the provenance a write token's records are filed under (the
@@ -42,7 +45,9 @@ from pathlib import Path
 
 from . import config
 
-SCOPES = ("read", "write")
+SCOPES = ("read", "write", "ingest")
+# The scopes that open anything over MCP. ``ingest`` is deliberately not one.
+MCP_SCOPES = frozenset({"read", "write"})
 TOKEN_PREFIX = "ahmcp_"
 MIN_TOKEN_CHARS = 32
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
@@ -67,6 +72,11 @@ class Identity:
 
     def can(self, scope: str) -> bool:
         return scope in self.scopes
+
+    @property
+    def uses_mcp(self) -> bool:
+        """True when some MCP tool is open to this identity."""
+        return bool(self.scopes & MCP_SCOPES)
 
 
 def tokens_path() -> Path:
@@ -108,7 +118,8 @@ def _parse_entry(raw: object, where: str) -> tuple[bytes, Identity]:
     scopes = [scope] if isinstance(scope, str) else scope
     if (not isinstance(scopes, list) or not scopes
             or any(s not in SCOPES for s in scopes)):
-        raise TokenConfigError(f"{where} ({name}): scope must be read, write, or a list of them")
+        raise TokenConfigError(
+            f"{where} ({name}): scope must be read, write, ingest, or a list of them")
     tenant = raw.get("tenant")
     if tenant is not None and (not isinstance(tenant, str) or not config.valid_tenant(tenant)):
         raise TokenConfigError(f"{where} ({name}): invalid tenant {tenant!r}")
@@ -146,7 +157,7 @@ class TokenStore:
         if not _MACHINE.match(machine):
             raise TokenConfigError(f"AGENT_HISTORY_MCP_MACHINE: invalid machine {machine!r}")
         out = []
-        for scope in SCOPES:
+        for scope in ("read", "write"):
             var = f"AGENT_HISTORY_MCP_{scope.upper()}_TOKEN"
             token = (os.environ.get(var) or "").strip()
             if not token:

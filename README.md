@@ -983,7 +983,8 @@ ever creates new files (`O_EXCL`, renamed into place). Undoing a record is an
 operator's job (`purge` on the hub).
 
 **Tokens.** Every request carries `Authorization: Bearer <token>`. A token has
-a scope (`read`: recall and show; `write`: record) and names exactly **one
+a scope (`read`: recall, show and fact_get; `write`: record, note and fact;
+`ingest`: batch upload only, refused by MCP with `403`) and names exactly **one
 tenant** index; the tenant never comes from the request. Prefer one scope per
 token. Only SHA-256 hashes are stored, in `$AGENT_HISTORY_HOME/mcp-tokens.json`
 (or `AGENT_HISTORY_MCP_TOKENS`), which must be `0600` and owned by the server's
@@ -1020,8 +1021,9 @@ default. A non-loopback `--host` is refused unless you pass
 `--allow-non-loopback`, which belongs only behind an authenticating
 TLS-terminating proxy. Requests without a valid token get `401` before they
 reach MCP; `GET /healthz` answers `ok` and nothing else. The tool list a
-client sees is filtered to its token's scope, and every call is checked
-again. Calls are rate-limited per token (60 reads and 20 writes a minute).
+client sees, and the `initialize` instructions, are filtered to its token's
+scope (a read-only token is told nothing about write tools), and every call is
+checked again. Calls are rate-limited per token (60 reads and 20 writes a minute).
 Results never include a hit's origin (the file path on the machine that
 shipped it); `project` is the session's working directory, as `search` shows.
 

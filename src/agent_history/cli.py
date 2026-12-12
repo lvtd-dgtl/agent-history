@@ -418,9 +418,10 @@ def _build_parser() -> argparse.ArgumentParser:
     tadd = mtok_sub.add_parser("add", help="create a token and print it once")
     tadd.add_argument("name")
     tadd.add_argument("--scope", required=True, action="append",
-                      choices=["read", "write"],
-                      help="read (recall/show) or write (record); repeatable, "
-                           "but prefer one scope per token")
+                      choices=["read", "write", "ingest"],
+                      help="read (recall/show/fact_get), write (record/note/"
+                           "fact) or ingest (batch upload only: no MCP access); "
+                           "repeatable, but prefer one scope per token")
     tadd.add_argument("--tenant", help="the one tenant index this token opens "
                                        "(omit on a hub without tenants)")
     tadd.add_argument("--machine", help="provenance for records written with "

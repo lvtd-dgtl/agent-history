@@ -13,21 +13,10 @@ from mcp.types import ToolAnnotations
 
 from . import __version__
 from .mcp_auth import Identity
-from .mcp_server import (DEFAULT_K, DEFAULT_SHOW_LIMIT, Gate, ToolFailure,
-                         _dump, fact, fact_get, note, recall, record, show_session)
+from .mcp_server import (DEFAULT_K, DEFAULT_SHOW_LIMIT, INSTRUCTIONS,  # noqa: F401
+                         Gate, ToolFailure, _dump, fact, fact_get, note, recall,
+                         record, show_session)
 
-INSTRUCTIONS = (
-    "Search and add to the user's history of AI conversations (Claude Code, "
-    "claude.ai, other agents, every machine). Use history_recall when past "
-    "context would help, history_show to read around a hit, and history_record "
-    "to save decisions, findings and links at milestones and when a chat wraps "
-    "up. history_note adds a session note (a summary with a link to its "
-    "source), kept apart from transcripts. Records and notes are append-only "
-    "and secrets are redacted before storage. history_fact keeps the current "
-    "value of a thing (a host, a default, where something lives) with its "
-    "history; history_fact_get reads it, and history_recall shows matching "
-    "facts first. Hits a newer hit appears to replace carry a warning."
-)
 
 
 def build_server(gate: Gate) -> MCPServer:

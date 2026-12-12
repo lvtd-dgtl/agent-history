@@ -630,3 +630,118 @@ def test_cli_serve_options_parse_either_side():
     assert args.port == 9001 and args.host == "127.0.0.1"
     args = parser.parse_args(["mcp", "serve", "--port", "9002", "--stdio"])
     assert args.port == 9002 and args.stdio
+
+
+# ------------------------------------------- scope-shaped MCP (M1, item 9)
+
+NOTE_ARGS = {"title": "t", "summary": "s",
+             "chat_url": "https://claude.ai/chat/00000000-0000-4000-8000-000000000000"}
+FACT_ARGS = {"subject": "lvtd-test-1", "predicate": "ssh host", "value": "10.0.0.9"}
+WRITE_WORDS = ("history_record", "history_note", "history_fact ", "history_fact,",
+               "save", "append-only")
+
+
+def _instructions(token, mode="legacy"):
+    async def get(client):
+        return client.instructions
+
+    return run_calls(token, get, mode=mode)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+def test_read_identity_gets_read_only_instructions(hub, mode):
+    text = _instructions(hub["tokens"]["read"], mode)
+    assert text == mcp_server.READ_INSTRUCTIONS
+    assert "history_recall" in text and "read-only" in text
+    assert not any(w in text for w in WRITE_WORDS)
+
+
+def test_write_identity_instructions_are_unchanged(hub):
+    combined = mcp_auth.add_token("both", ["read", "write"], "kim")
+    assert _instructions(hub["tokens"]["write"]) == mcp_server.INSTRUCTIONS
+    assert _instructions(combined) == mcp_server.INSTRUCTIONS
+    assert "history_record" in mcp_server.INSTRUCTIONS
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("history_record", None), ("history_note", NOTE_ARGS), ("history_fact", FACT_ARGS)])
+def test_read_identity_direct_write_calls_are_denied(hub, tool, args):
+    async def call(client):
+        return await client.call_tool(tool, args or RECORD)
+
+    result = run_calls(hub["tokens"]["read"], call)
+    assert result.is_error and "may not call" in text_of(result)
+    assert not batches(hub)
+    with config.tenant_home("kim"):
+        assert "10.0.0.9" not in json.dumps(mcp_server.fact_get(
+            mcp_auth.TokenStore().authenticate(hub["tokens"]["read"])))
+
+
+def test_ingest_scope_opens_no_mcp(hub):
+    ingest = mcp_auth.add_token("kim-ingest", ["ingest"], "kim")
+    who = mcp_auth.TokenStore().authenticate(ingest)
+    assert who is not None and who.scopes == {"ingest"} and not who.uses_mcp
+    response = post(app_for(), {"Authorization": f"Bearer {ingest}"})
+    assert response.status_code == 403
+    assert response.json() == {"error": "forbidden"}
+    gate = mcp_server.Gate(None)
+    for tool in mcp_server.TOOL_SCOPE:
+        with pytest.raises(mcp_server.ToolFailure, match="may not call"):
+            gate.authorize(who, tool)
+    # ingest + read is read, not write
+    mixed = mcp_auth.TokenStore().authenticate(
+        mcp_auth.add_token("kim-mixed", ["ingest", "read"], "kim"))
+    with pytest.raises(mcp_server.ToolFailure):
+        gate.authorize(mixed, "history_record")
+    assert mcp_server.instructions_for(who) == mcp_server.NO_TOOLS_INSTRUCTIONS
+
+
+def test_stdio_refuses_an_ingest_only_token(hub, monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_HISTORY_MCP_TOKEN",
+                       mcp_auth.add_token("kim-ingest", ["ingest"], "kim"))
+    assert mcp_server.serve(transport="stdio") == 1
+    assert "no read or write scope" in capsys.readouterr().err
+
+
+def test_cli_can_add_an_ingest_token(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AGENT_HISTORY_MCP_TOKENS", str(tmp_path / "t" / "tokens.json"))
+    assert cli.main(["mcp", "token", "add", "boat-ingest", "--scope", "ingest"]) == 0
+    assert mcp_auth.list_tokens()[0]["scope"] == ["ingest"]
+
+
+def _legacy_token_file(path, tokens):
+    """The live hub's file as `token add` wrote it before M1: scope as a list
+    or a bare string, created/rotated dates, machine optional."""
+    entries = [
+        {"name": "router-read", "sha256": mcp_auth.digest(tokens["r"]).hex(),
+         "scope": ["read"], "tenant": None, "created": "2026-10-01"},
+        {"name": "router-write", "sha256": mcp_auth.digest(tokens["w"]).hex(),
+         "scope": ["write"], "tenant": None, "machine": "claude-ai",
+         "created": "2026-10-01", "rotated": "2026-11-02"},
+        {"name": "old-style", "sha256": mcp_auth.digest(tokens["o"]).hex(),
+         "scope": "read", "tenant": "kim"},
+        {"name": "both", "sha256": mcp_auth.digest(tokens["b"]).hex(),
+         "scope": ["read", "write"], "tenant": "kim"},
+    ]
+    path.write_text(json.dumps({"tokens": entries}, indent=2) + "\n")
+    path.chmod(0o600)
+
+
+def test_existing_token_file_keeps_its_tools(hub, monkeypatch):
+    path = hub["tmp"] / "legacy-tokens.json"
+    tokens = {k: f"ahmcp_{k}" + "x" * 40 for k in "rwob"}
+    _legacy_token_file(path, tokens)
+    monkeypatch.setenv("AGENT_HISTORY_MCP_TOKENS", str(path))
+
+    async def names(client):
+        return {t.name for t in (await client.list_tools()).tools}
+
+    read_tools = {"history_recall", "history_show", "history_fact_get"}
+    write_tools = {"history_record", "history_note", "history_fact"}
+    assert run_calls(tokens["r"], names) == read_tools
+    assert run_calls(tokens["o"], names) == read_tools
+    assert run_calls(tokens["w"], names) == write_tools
+    assert run_calls(tokens["b"], names) == read_tools | write_tools
+    store_ = mcp_auth.TokenStore()
+    assert store_.authenticate(tokens["w"]).machine == "claude-ai"
+    assert all(store_.authenticate(t).uses_mcp for t in tokens.values())
