@@ -122,8 +122,10 @@ def _build_parser() -> argparse.ArgumentParser:
                           "(covers transcripts no longer on disk)")
     shp.add_argument("--policy", metavar="FILE", default=None,
                      help="JSON allow-list of agents and projects that may ship "
-                          "(else AGENT_HISTORY_SHIP_POLICY; an http destination "
-                          "ships nothing without one)")
+                          "to the http destinations (and to ssh only with --to "
+                          "ssh); else AGENT_HISTORY_SHIP_POLICY_<NAME> or "
+                          "AGENT_HISTORY_SHIP_POLICY. An http destination ships "
+                          "nothing without one")
     shp.add_argument("--to", metavar="NAME", default=None, dest="only",
                      help="only this destination (ssh, hub, or a named one)")
     shp.add_argument("--status", action="store_true",
@@ -891,13 +893,8 @@ def _cmd_doctor() -> int:
         print(f"ship to:    MISCONFIGURED — {exc}")
     for line in ship.status_lines(dests):
         print(f"ship to:    {line}" if not line.startswith("  ") else f"           {line}")
-    if dests:
-        try:
-            pol = ship.load_policy()
-            print("ship policy: " + (pol.source if pol else
-                  "none (ssh ships everything; http destinations ship nothing)"))
-        except ship.policy_mod.PolicyError as exc:
-            print(f"ship policy: INVALID — {exc}")
+    for dest in dests:
+        print(f"ship policy: {ship.policy_line(dest)}")
     if config.remote_url():
         print(f"search hub: {config.remote_url()}")
 

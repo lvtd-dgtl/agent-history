@@ -65,7 +65,8 @@ class FakeHub:
                 for line in lines:
                     rec = json.loads(line)
                     if not isinstance(rec, dict) or rec.get("machine") != hub.machine:
-                        return self._send(422, {"error": "wrong_machine"})
+                        # As the real gateway: one code for every invalid batch.
+                        return self._send(422, {"error": "invalid_batch"})
                 if hub.mode == "reject":
                     return self._send(422, {"error": "invalid_record"})
                 duplicate = sha in hub.stored

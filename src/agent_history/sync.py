@@ -174,7 +174,9 @@ def sync_files(files: list[Path], *, adapter=None, do_ship: bool | None = None,
                     return False
                 config.secure_file(config.ship_lock_path())
                 try:
-                    policy = ship.load_policy()
+                    # sync ships only to the ssh destination: its own policy
+                    # (AGENT_HISTORY_SHIP_POLICY_SSH), never the http one.
+                    policy = ship.ssh_policy()
                 except ship.policy_mod.PolicyError as exc:
                     # Fail closed: a broken policy never means "ship all".
                     _log(f"ship skipped: {exc}")

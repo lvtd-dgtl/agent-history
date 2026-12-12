@@ -296,9 +296,17 @@ def destinations() -> list[Destination]:
     return out
 
 
-def ship_policy_path() -> Path | None:
-    """The ship policy file from AGENT_HISTORY_SHIP_POLICY, if set."""
-    raw = (_env("AGENT_HISTORY_SHIP_POLICY", "") or "").strip()
+def ship_policy_var(dest: str | None = None) -> str:
+    """The variable naming a ship policy file: AGENT_HISTORY_SHIP_POLICY
+    (every http destination), or AGENT_HISTORY_SHIP_POLICY_<NAME> for one
+    destination (``ssh`` -> ``..._SSH``, ``work-2`` -> ``..._WORK_2``)."""
+    base = "AGENT_HISTORY_SHIP_POLICY"
+    return f"{base}_{dest.upper().replace('-', '_')}" if dest else base
+
+
+def ship_policy_path(dest: str | None = None) -> Path | None:
+    """The ship policy file from ``ship_policy_var(dest)``, if set."""
+    raw = (_env(ship_policy_var(dest), "") or "").strip()
     return Path(raw).expanduser() if raw else None
 
 
