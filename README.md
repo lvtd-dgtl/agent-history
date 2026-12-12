@@ -989,7 +989,12 @@ tenant** index; the tenant never comes from the request. Prefer one scope per
 token. Only SHA-256 hashes are stored, in `$AGENT_HISTORY_HOME/mcp-tokens.json`
 (or `AGENT_HISTORY_MCP_TOKENS`), which must be `0600` and owned by the server's
 user; comparison is constant-time, and adding or revoking a token takes effect
-without a restart. Tokens are never accepted in argv and never logged.
+without a restart (the file is re-read when it is replaced, rewritten,
+chmodded or removed, even if its size and mtime stay the same). On a hub
+(`AGENT_HISTORY_HUB=1`) a token file that turns unreadable, malformed,
+group/world-accessible or foreign-owned stops **every** token at once,
+environment tokens included, until a valid file is back; elsewhere the last
+good set stays in force. Tokens are never accepted in argv and never logged.
 
 ```console
 $ agent-history mcp token add router-read  --scope read  --tenant kim

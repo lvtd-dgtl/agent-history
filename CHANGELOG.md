@@ -11,6 +11,24 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Added
+- `agent-history mcp serve --expected-host HOST[:PORT]`
+  (`AGENT_HISTORY_MCP_EXPECTED_HOST`): behind a proxy, accept exactly that one
+  Host, refuse any Origin header, and hand the MCP SDK a loopback Host so
+  `initialize` works without `421`. Off by default.
+- An `ingest` token scope, distinct from `read` and `write`. It opens no MCP
+  tool: the HTTP front door answers `403` and stdio refuses it.
+
+### Changed
+- `initialize` instructions follow the caller's scope: a read-only token is
+  told only about read tools. Tokens with write scope get the same text as
+  before, and every token keeps its current tool list.
+- The token file is re-read when it is replaced or chmodded even if its size
+  and mtime are unchanged (device, inode, ctime, mode and owner are compared).
+- On a hub (`AGENT_HISTORY_HUB=1`), a token file that turns invalid, unsafe or
+  unreadable revokes every token at once until a valid file is back. The hub
+  MCP unit template now sets `AGENT_HISTORY_HUB=1`.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed
