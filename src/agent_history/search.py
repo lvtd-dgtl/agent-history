@@ -335,7 +335,7 @@ def run(
                    min_chars=min_chars, per_session=per_session)
 
     if side == "hub":
-        if len(store.agent_set(agent)) < 2:
+        if len(store.agent_set(agent)) < 2 and (as_json or tz != "local"):
             return remote.passthrough(remote.search_args(
                 query, full=full, as_json=as_json, tenant=tenant, **options))
         # An agent list is asked one agent at a time (see _hub_results), so
@@ -470,7 +470,7 @@ def fuse(lists: list[list[dict]], *, sort: str, k: int,
 _HUB_DEFAULTS = {"agent": "?", "file": "", "session_id": "",
                  "session_uid": None, "cwd": "",
                  "timestamp": "", "role": "?", "machine": "hub",
-                 "distance": None}
+                 "score": None, "distance": None}
 
 
 def _as_dict(row: tuple) -> dict:

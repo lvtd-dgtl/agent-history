@@ -131,3 +131,21 @@ def test_show_marks_utc_without_changing_json(conversation, capsys):
     assert "2026-01-01T06:00:00Z" in capsys.readouterr().out
     show.render("s1", rows, as_json=True, tz="local")
     assert "2026-01-01T06:00:00Z" in capsys.readouterr().out
+
+
+def test_hub_local_time_is_rendered_on_client(conversation, monkeypatch, capsys):
+    from agent_history import search
+    rows = show.rows_for("s1", limit=1)
+    monkeypatch.setattr(show.config, "remote_url", lambda: "ssh://hub")
+    monkeypatch.setattr(show.timeaxis, "display", lambda stamp, tz, **kw: "client-" + tz)
+
+    def answer(command):
+        assert "--json" in command and "--tz" not in command
+        return [dict(row, score=None, distance=None) for row in rows]
+
+    monkeypatch.setattr(show.remote, "query_json", answer)
+    monkeypatch.setattr(show.remote, "passthrough", lambda command: 1)
+    assert show.run("s1", where="hub", tz="local") == 0
+    assert "client-local" in capsys.readouterr().out
+    assert search.run("query", where="hub", tz="local") == 0
+    assert "client-local" in capsys.readouterr().out

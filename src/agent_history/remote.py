@@ -103,10 +103,8 @@ def search_args(query: str, *, k: int, cwd: str | None, agent: str | None,
 
 
 def show_args(target_: str, *, around: str | None, limit: int,
-              as_json: bool, tenant: str | None = None, tz: str = "utc") -> list[str]:
+              as_json: bool, tenant: str | None = None) -> list[str]:
     out = ["show", "--limit", str(limit)]
-    if tz != "utc":
-        out += ["--tz", tz]
     if tenant:
         out += ["--tenant", tenant]
     if around:

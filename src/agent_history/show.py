@@ -89,8 +89,16 @@ def run(target: str, *, around: str | None = None, limit: int = 40,
         rows = rows_for(target, around=around, limit=limit)
     if not rows and configured and where != "local":
         # A hit from another machine is not in the local index; the hub has it.
+        if tz == "local" and not as_json:
+            try:
+                rows = remote.query_json(remote.show_args(
+                    target, around=around, limit=limit, as_json=True, tenant=tenant))
+            except remote.RemoteError as exc:
+                print(f"error: hub show failed: {exc}", file=sys.stderr)
+                return 1
+            return render(target, rows, as_json=False, tenant=tenant, tz=tz)
         return remote.passthrough(remote.show_args(
-            target, around=around, limit=limit, as_json=as_json, tenant=tenant, tz=tz))
+            target, around=around, limit=limit, as_json=as_json, tenant=tenant))
     return render(target, rows, as_json=as_json, tz=tz)
 
 

@@ -132,7 +132,7 @@ def _search(args, scope: list[str]) -> int:
     results = (lists[0] if len(lists) == 1
                else search.fuse(lists, sort=args.sort, k=args.k,
                                 per_session=args.per_session))
-    return search.emit(results, full=args.full, as_json=args.as_json, tz=args.tz)
+    return search.emit(results, full=args.full, as_json=args.as_json)
 
 
 def _fact(args, scope: list[str]) -> int:
@@ -166,5 +166,5 @@ def _show(args, scope: list[str]) -> int:
         return show.render(args.target, [], as_json=args.as_json)
     tenant, rows = found[0]
     rows = [{**row, "tenant": tenant} for row in rows]
-    return show.render(args.target, rows, as_json=args.as_json, tz=args.tz,
+    return show.render(args.target, rows, as_json=args.as_json,
                        tenant=tenant if len(scope) > 1 else None)
