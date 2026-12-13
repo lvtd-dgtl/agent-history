@@ -125,10 +125,12 @@ def _embedding(q, dimension):
     return vector, (time.perf_counter() - started) * 1000
 
 
-def _rank(hits, expect):
+def _rank(hits, expect, *, roles=None):
     # Session labels are canonical UIDs. A matching raw id in an unrelated
     # session must not satisfy the same expectation.
     for i, hit in enumerate(hits, 1):
+        if roles is not None and hit["role"] not in roles:
+            continue
         if any(hit["session_uid"] == e["session"] and evaluate.matches(hit, e)
                for e in expect):
             return i
