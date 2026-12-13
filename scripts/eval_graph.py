@@ -50,7 +50,7 @@ class Invalid(Exception):
     """Safe, label-free failure message for the output manifest."""
 
 
-def questions(path, now):
+def questions(path, now, *, annotate=None):
     # Keep stock eval validation and matching, with a fixed reference for
     # relative dates. Metadata is joined by physical line, including comments.
     with patch.object(timeaxis, "time", SimpleNamespace(time=lambda: now)):
@@ -65,9 +65,11 @@ def questions(path, now):
         if not all("session" in e and "text" in e for e in q["expect"]):
             raise Invalid(f'expected session and text on line {q["line"]}')
         topic = raw.get("topic", raw.get("topic_id"))
+        q["group"] = group
+        if annotate:
+            topic = annotate(q, raw)
         if topic is None or topic == "":
             topic = group
-        q["group"] = group
         q["topic"] = topics.setdefault(topic, len(topics))
     return queries
 
@@ -133,6 +135,24 @@ def _rank(hits, expect):
     return None
 
 
+def search_once(q, vector, now, pilot):
+    with closing(_open()) as db, \
+            patch.object(store, "open_for_read", lambda **kw: db), \
+            patch.object(embed, "embed", lambda *a, **kw: vector), \
+            patch.object(search, "time", SimpleNamespace(time=lambda: now)):
+        start = time.perf_counter()
+        hits = search.search_rows(q["query"], k=K, cwd=q["cwd"], agent=q["agent"],
+                                  window=q["window"], mode="hybrid", include_facts=False,
+                                  _pilot=pilot, **q.get("filters", {}))
+        elapsed = 1000 * (time.perf_counter() - start)
+    return hits, elapsed
+
+
+def peak_rss_mib():
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / (1024**2 if sys.platform == "darwin" else 1024)
+
+
 def _trial(variant, q, vector, now):
     """One warm local search. Timing excludes IPC, validation and scoring labels."""
     pilot = graph_pilot.Pilot(variant)
@@ -142,15 +162,7 @@ def _trial(variant, q, vector, now):
         pools.append(merged)
         return pilot(query, merged)
 
-    with closing(_open()) as db, \
-            patch.object(store, "open_for_read", lambda **kw: db), \
-            patch.object(embed, "embed", lambda *a, **kw: vector), \
-            patch.object(search, "time", SimpleNamespace(time=lambda: now)):
-        start = time.perf_counter()
-        hits = search.search_rows(q["query"], k=K, cwd=q["cwd"], agent=q["agent"],
-                                  window=q["window"], mode="hybrid", include_facts=False,
-                                  _pilot=observe)
-        elapsed = 1000 * (time.perf_counter() - start)
+    hits, elapsed = search_once(q, vector, now, observe)
     if len(pools) != 1:
         raise Invalid(f'fallback or missing hybrid pool on line {q["line"]}')
     pool = pools[0]
@@ -159,11 +171,10 @@ def _trial(variant, q, vector, now):
         signature.update(repr(item).encode())
     first = (search._as_dict((*row, *values))
              for row, values in pool[:graph_pilot.LIMIT])
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return dict(rank=_rank(hits, q["expect"]), pool=signature.digest(),
                 correct_in_first_64=_rank(first, q["expect"]) is not None,
                 anchored=pilot.anchored, link_triggered=pilot.link_triggered,
-                search_ms=elapsed, peak_rss_mib=rss / (1024**2 if sys.platform == "darwin" else 1024))
+                search_ms=elapsed, peak_rss_mib=peak_rss_mib())
 
 
 def _paired(q, trials, embed_ms):
@@ -178,35 +189,35 @@ def _paired(q, trials, embed_ms):
                 latency_ms={arm: round(trials[arm]["search_ms"] + embed_ms, 4) for arm in ARMS})
 
 
-def run_queries(queries, now, snapshot):
+def run_queries(queries, now, snapshot, *, arms=ARMS, trial_fn=_trial, pair_fn=_paired):
     # Fresh interpreters keep high-water RSS independent. One local embedding
     # per question, sequential searches in rotating order to share cache effects.
     rows = []
-    rss = dict.fromkeys(ARMS, 0)
+    rss = dict.fromkeys(arms, 0)
     with ExitStack() as stack:
         workers = {a: stack.enter_context(ProcessPoolExecutor(
-            max_workers=1, mp_context=multiprocessing.get_context("spawn"))) for a in ARMS}
-        for arm in ARMS:
+            max_workers=1, mp_context=multiprocessing.get_context("spawn"))) for a in arms}
+        for arm in arms:
             if workers[arm].submit(_snapshot).result() != snapshot:
                 raise Invalid(f"snapshot changed before {arm}")
         try:
             for i, q in enumerate([queries[0], *queries]):  # one discarded warmup
                 vector, embed_ms = _embedding(q, snapshot["dimension"])
                 trials = {}
-                shift = (i - 1) % len(ARMS)
-                for arm in ARMS[shift:] + ARMS[:shift]:
-                    trial = workers[arm].submit(_trial, arm, q, vector, now).result()
+                shift = (i - 1) % len(arms)
+                for arm in arms[shift:] + arms[:shift]:
+                    trial = workers[arm].submit(trial_fn, arm, q, vector, now).result()
                     rss[arm] = max(rss[arm], trial["peak_rss_mib"])
                     trials[arm] = trial
-                row = _paired(q, trials, embed_ms)
+                row = pair_fn(q, trials, embed_ms)
                 if i:
                     rows.append(row)
         finally:
-            for arm in ARMS:
+            for arm in arms:
                 if workers[arm].submit(_snapshot).result() != snapshot:
                     raise Invalid(f"snapshot changed after {arm}")
     perf = {}
-    for arm in ARMS:
+    for arm in arms:
         times = sorted(r["latency_ms"][arm] for r in rows)
         perf[arm] = {"warm_p95_ms": times[math.ceil(.95 * len(times)) - 1],
                      "peak_rss_mib": round(rss[arm], 4)}
@@ -275,25 +286,20 @@ def identifier_groups(groups, requested):
                   & {"pr", "prs", "file", "files", "path", "paths", "pull"})
 
 
-def evaluate_file(args, manifest):
+def frozen_run(args, manifest, *, load_questions=questions, **options):
     if not os.environ.get("AGENT_HISTORY_HOME"):
         raise Invalid("set AGENT_HISTORY_HOME to the frozen copy")
     now = timeaxis.instant(args.now)
     if not math.isfinite(now):
         raise Invalid("invalid frozen clock")
-    queries = questions(args.queries, now)
-    groups = sorted({q["group"] for q in queries})
-    identifiers = identifier_groups(groups, args.identifier_group)
+    queries = load_questions(args.queries, now)
     manifest.update(
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         model=MODEL, clock=timeaxis.iso(now), timezone=os.environ["TZ"],
-        input_sha256=_digest(args.queries), identifier_groups=identifiers,
+        input_sha256=_digest(args.queries),
         filters={"k": K, "mode": "hybrid", "sort": "relevance", "include_facts": False,
                  "recency": None, "per_session": None, "subagents": "include",
                  "per_query": ["cwd", "agent", "since", "until"]},
-        weights={"exact": graph_pilot.EXACT, "assistant": graph_pilot.ASSISTANT,
-                 "link": graph_pilot.LINK, "seconds": graph_pilot.SECONDS,
-                 "limit": graph_pilot.LIMIT},
         bootstrap={"draws": DRAWS, "seed": SEED, "unit": "topic or topic_id, else group",
                    "interval": "paired percentile 95%, nearest rank"},
         latency="warm search plus shared local embedding, rotating order, nearest-rank p95",
@@ -306,7 +312,7 @@ def evaluate_file(args, manifest):
     manifest["snapshot_sha256"] = _digest(config.db_path())
     try:
         manifest["model_digest"] = _model_digest()
-        rows, perf = run_queries(queries, now, snapshot)
+        rows, perf = run_queries(queries, now, snapshot, **options)
         if _model_digest() != manifest["model_digest"]:
             raise Invalid("embedding model changed")
     finally:
@@ -314,19 +320,40 @@ def evaluate_file(args, manifest):
         if (manifest["chunks_after"] != args.expected_chunks
                 or _digest(config.db_path()) != manifest["snapshot_sha256"]):
             raise Invalid("snapshot changed during run")
+    return rows, perf
+
+
+def evaluate_file(args, manifest):
+    def load(path, now):
+        queries = questions(path, now)
+        groups = sorted({q["group"] for q in queries})
+        manifest["identifier_groups"] = identifier_groups(groups, args.identifier_group)
+        return queries
+
+    manifest.update(
+        weights={"exact": graph_pilot.EXACT, "assistant": graph_pilot.ASSISTANT,
+                 "link": graph_pilot.LINK, "seconds": graph_pilot.SECONDS,
+                 "limit": graph_pilot.LIMIT},
+    )
+    rows, perf = frozen_run(args, manifest, load_questions=load)
+    groups = sorted({q["group"] for q in rows})
+    identifiers = manifest["identifier_groups"]
     return {"valid": True, "performance": perf, "queries": rows,
             "overall": summarize(rows),
             "identifiers": summarize([r for r in rows if r["group"] in identifiers]),
             "by_group": {g: summarize([r for r in rows if r["group"] == g]) for g in groups}}
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def argument_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("queries", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--expected-chunks", type=int, default=209665)
     parser.add_argument("--now", default=CLOCK, help="fixed ISO datetime")
-    parser.add_argument("--identifier-group", action="append")
+    return parser
+
+
+def run_cli(parser, argv, evaluate_fn):
     args = parser.parse_args(argv)
     if args.output.exists():
         parser.error("choose a new output file")
@@ -335,7 +362,7 @@ def main(argv=None):
     time.tzset()
     manifest = {}
     try:
-        result = evaluate_file(args, manifest)
+        result = evaluate_fn(args, manifest)
     except Invalid as exc:
         result = {"valid": False, "reason": str(exc)}
     except (evaluate.EvalError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
@@ -348,8 +375,14 @@ def main(argv=None):
         out.write("\n")
     if not result["valid"]:
         print("invalid run:", result["reason"], file=sys.stderr)
-        return 1
-    return 0
+    return result
+
+
+def main(argv=None):
+    parser = argument_parser(__doc__)
+    parser.add_argument("--identifier-group", action="append")
+    result = run_cli(parser, argv, evaluate_file)
+    return 0 if result["valid"] else 1
 
 
 if __name__ == "__main__":
