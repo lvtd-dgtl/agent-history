@@ -668,7 +668,11 @@ def hybrid_query(
 
     merged = sorted(scored.items(), key=lambda item: -item[1][1])
     if _pilot is not None:  # test-only, after all filters and before truncation
-        merged = _pilot(query_text, merged)
+        from .pr_lookup import Lookup
+        if isinstance(_pilot, Lookup):
+            merged = _pilot.apply(db, query_text, merged, narrowing)
+        else:
+            merged = _pilot(query_text, merged)
     return [(*key, distance, score) for key, (distance, score) in merged[:k]]
 
 
