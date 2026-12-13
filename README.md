@@ -392,6 +392,10 @@ All four apply over the hub too: the window and half-life travel to the hub
 as absolute UTC instants (so the hub's time zone does not matter), and are
 only sent when used, so an older hub still answers every other search.
 
+Search and show leave timestamps without an offset unchanged. A remote
+record may have been written in a different time zone, so its local clock
+time alone cannot tell us the UTC time.
+
 ## Context injection (on by default)
 
 A UserPromptSubmit hook embeds each prompt you type (locally, via Ollama),

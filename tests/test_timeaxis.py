@@ -141,3 +141,10 @@ def test_extreme_stored_timestamps_do_not_raise():
     for value in ("0001-01-01T00:00:00", "9999-12-31T23:59:59"):
         assert isinstance(timeaxis.instant(value), float)
         assert isinstance(timeaxis.local(value), str)
+
+
+def test_remote_display_only_converts_known_offsets():
+    stamp = "2026-01-01T12:00:00"
+    for zone in ("utc", "local"):
+        assert timeaxis.display(stamp, zone) == stamp
+    assert timeaxis.display(stamp + "-05:00", "utc") == "2026-01-01T17:00:00Z"

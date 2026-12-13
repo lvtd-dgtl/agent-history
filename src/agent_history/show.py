@@ -96,7 +96,8 @@ def run(target: str, *, around: str | None = None, limit: int = 40,
             except remote.RemoteError as exc:
                 print(f"error: hub show failed: {exc}", file=sys.stderr)
                 return 1
-            return render(target, rows, as_json=False, tenant=tenant, tz=tz)
+            resolved = rows[0].get("tenant") if rows else None
+            return render(target, rows, as_json=False, tenant=resolved or tenant, tz=tz)
         return remote.passthrough(remote.show_args(
             target, around=around, limit=limit, as_json=as_json, tenant=tenant))
     return render(target, rows, as_json=as_json, tz=tz)

@@ -141,11 +141,12 @@ def test_hub_local_time_is_rendered_on_client(conversation, monkeypatch, capsys)
 
     def answer(command):
         assert "--json" in command and "--tz" not in command
-        return [dict(row, score=None, distance=None) for row in rows]
+        return [dict(row, score=None, distance=None, tenant="team") for row in rows]
 
     monkeypatch.setattr(show.remote, "query_json", answer)
     monkeypatch.setattr(show.remote, "passthrough", lambda command: 1)
     assert show.run("s1", where="hub", tz="local") == 0
-    assert "client-local" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "client-local" in output and "tenant=team" in output
     assert search.run("query", where="hub", tz="local") == 0
     assert "client-local" in capsys.readouterr().out

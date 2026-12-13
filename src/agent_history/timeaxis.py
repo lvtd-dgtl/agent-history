@@ -58,11 +58,14 @@ def iso(epoch: float) -> str:
 
 def display(timestamp: str | None, tz: str, *, precision: str = "seconds") -> str:
     """Show an instant with its zone, keeping unparseable values unmodified."""
-    when = instant(timestamp)
-    if when == float("-inf"):
-        return timestamp or ""
+    if not timestamp:
+        return ""
     try:
-        value = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+        value = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        # Older rows can come from another machine with an unknown local zone.
+        if value.tzinfo is None:
+            return timestamp
+        value = value.astimezone(datetime.timezone.utc)
         if tz == "local":
             return value.astimezone().isoformat(timespec=precision)
         return value.isoformat(timespec=precision).removesuffix("+00:00") + "Z"
