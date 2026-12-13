@@ -22,6 +22,15 @@ from typing import Iterable
 
 MARKER = "[REDACTED:{}]"
 
+# Share the credential syntax between exact span extraction and the cheaper
+# yes/no check used by search.
+_URL_PASSWORD = re.compile(r"://[^/\s:@'\"<>]+:([^\s'\"<>/?#]+)@")
+_NAME = re.compile(r"[A-Za-z0-9_.-]+", re.I)
+_SECRET_NAME = re.compile(
+    r"(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key"
+    r"|private[_-]?key|client[_-]?secret|auth[_-]?key|credentials?)", re.I)
+_VALUE = re.compile(r"""["']?[ \t]*[:=][ \t]*["']?([^\s"'`,;]{8,})""")
+
 # (class, pattern, group holding the secret). Order is priority: when spans
 # overlap, the earlier class wins.
 _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
@@ -51,13 +60,11 @@ _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     # The password runs to the last @ before the host, so one containing @
     # is redacted whole; it never crosses into the path, query or fragment.
     ("url_password", re.compile(
-        r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'\"<>]+:([^\s'\"<>/?#]+)@"), 1),
+        r"\b[a-zA-Z][a-zA-Z0-9+.-]*" + _URL_PASSWORD.pattern), 1),
     # name = value, name: value, "name": "value", --name=value
     ("assignment", re.compile(
-        r"(?i)\b[A-Za-z0-9_.-]*"
-        r"(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key"
-        r"|private[_-]?key|client[_-]?secret|auth[_-]?key|credentials?)"
-        r"[A-Za-z0-9_.-]*[\"']?[ \t]*[:=][ \t]*[\"']?([^\s\"'`,;]{8,})"), 1),
+        r"(?i)\b[A-Za-z0-9_.-]*" + _SECRET_NAME.pattern
+        + r"[A-Za-z0-9_.-]*" + _VALUE.pattern), 1),
 ]
 
 # Values an `assignment` match must not redact: references, placeholders and
@@ -97,6 +104,28 @@ def _plausible_assignment_value(value: str) -> bool:
 
 
 Span = tuple[int, int, str]
+
+
+def looks_sensitive(text: str) -> bool:
+    """Conservative secret check for search, including unredacted indexes.
+
+    The generic patterns in spans() retry long names and URL schemes at each
+    word boundary. Here we can ignore the scheme and scan each name just once.
+    """
+    for cls, pattern, _ in _PATTERNS:
+        if cls == "url_password":
+            if any(not _is_placeholder(m[1]) for m in _URL_PASSWORD.finditer(text)):
+                return True
+        elif cls == "assignment":
+            for name in _NAME.finditer(text):
+                if not _SECRET_NAME.search(name[0]):
+                    continue
+                value = _VALUE.match(text, name.end())
+                if value and _plausible_assignment_value(value[1]):
+                    return True
+        elif pattern.search(text):
+            return True
+    return False
 
 
 def spans(text: str) -> list[Span]:

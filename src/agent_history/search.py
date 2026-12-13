@@ -5,7 +5,8 @@ Three modes:
 - hybrid (default): vector similarity and BM25 full-text, merged with
   reciprocal rank fusion. Embeddings find "what did we decide about auth";
   full-text finds exact identifiers ("os error 11001", a function name) that
-  embed poorly. Fusion means each covers the other's blind spot.
+  embed poorly. For a qualified PR, relevance search also checks for
+  literal links to that pull request.
 - vector: embeddings only — the pre-0.6 behaviour.
 - text: full-text only. Needs no Ollama, so it also serves as the fallback
   when the embedding endpoint is down.
@@ -103,6 +104,11 @@ def search_rows(
     # "a,b" becomes a clean list; "," or " " names no agent at all.
     agent = ",".join(sorted(agents - {facts.AGENT})) or None
 
+    # Newest chooses its candidates by plain reciprocal rank fusion before
+    # sorting by timestamp. Keep the exact PR lookup for relevance only.
+    if mode == "hybrid" and sort != "relevance":
+        mode = "rrf"
+
     db = store.open_for_read(check_model=(mode != "text"))
     narrowing = {"cwd": cwd, "agent": agent, "machine": machine,
                  "exclude_machine": exclude_machine, "window": window,
@@ -160,7 +166,8 @@ def _fetcher(db, query: str, mode: str, narrowing: dict):
         print(f"note: embedding unavailable ({exc}); "
               "full-text results only", file=sys.stderr)
         return lambda n: [(*r, None, None) for r in store.text_query(db, query, n, **narrowing)]
-    return lambda n: store.hybrid_query(db, vector, query, n, **narrowing)
+    return lambda n: store.hybrid_query(db, vector, query, n,
+                                        lookup_pr=(mode == "hybrid"), **narrowing)
 
 
 def make_filters(*, roles: list[str] | None = None,

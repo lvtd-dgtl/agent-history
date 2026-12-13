@@ -47,6 +47,7 @@ def test_each_class_is_redacted(text, cls):
     out, counts = redact.redact(text)
     assert f"[REDACTED:{cls}]" in out
     assert counts[cls] >= 1
+    assert redact.looks_sensitive(text)
 
 
 def test_only_the_secret_part_is_replaced():

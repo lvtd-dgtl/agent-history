@@ -49,6 +49,10 @@ exact identifiers embeddings are bad at (`os error 11001`, a function name);
 the rankings are fused. `--mode text` needs no Ollama at all, and hybrid
 degrades to it gracefully when the embedder is down.
 
+Name one pull request (`owner/repo#123` or a GitHub PR URL) and hybrid
+relevance search also [looks for the exact PR link](#finding-a-pull-request)
+in indexed text, preferring assistant replies.
+
 **What was true when.** Search takes a time window (`--since`, `--until`,
 `--as-of`) and an opt-in recency half-life; curated **facts** keep the
 current value of a thing with what it replaced; and a hit that a newer hit
@@ -257,6 +261,44 @@ outranks its own correction when relevance genuinely separates them.
 chronologically instead — useful for "what's the latest on X". Start
 with `doctor` if anything misbehaves — it reports whether Ollama is reachable,
 what was detected, how much is indexed, and flags misconfigured docs roots.
+
+### Finding a pull request
+
+Use the **exact case of the owner and repository** as they appear in the
+indexed link. Hybrid relevance search recognizes these forms.
+
+- `owner/repo#123`, `owner/repo PR 123` or `owner/repo: pull request #123`.
+  A space, comma or colon can separate the repository from the reference.
+- `PR #123 in owner/repo`, `pull request 123 for owner/repo` or
+  `#123 (owner/repo)`. The connecting word is optional and can be
+  `in`, `for`, `on`, `of` or `from`. With `PR` or `pull request`, the
+  `#` is optional in either order.
+- `owner/repo/pull/123` or `https://github.com/owner/repo/pull/123`.
+  The GitHub host is case-insensitive and accepts `www.`, with or without
+  `http://` or `https://`. Links ending in `/files`, `/commits` or `/checks`
+  also work.
+
+A bare `#123`, conflicting references, queries over 512 characters,
+`--sort newest` and text-only or vector-only searches keep the usual
+ranking. A transcript chunk must contain the literal `owner/repo/pull/123`
+path and pass your filters. The lookup skips chunks over 1,500 characters
+and rejects queries or chunks with conflicting PRs, redaction markers,
+likely secrets, home directories or sensitive file paths. Plain names
+such as `org/env-config` and `org/token-service` work in PR references.
+
+At 17 raw full-text matches the lookup gives up **before filtering**, so
+hits outside your requested machine, directory or time window count too.
+More than eight verified chunks also leaves the original ranking intact.
+
+Within each index, verified transcript hits lead with assistant replies
+first. Their scores run from 1.00 down to 0.93 in steps of 0.01. These
+scores encode priority. Ordinary hybrid scores peak around 0.033, so
+with `--recency` a promoted hit can stay ahead for about five half-lives.
+Merging local and hub lists recalculates scores from each hit's rank in
+its own list. A newer hub hit at the same rank can come first.
+
+Set `AGENT_HISTORY_PR_LOOKUP=0` where search runs to disable the lookup.
+`false`, `off` and `no` also work, regardless of case.
 
 ### Coverage: what never made it into the index
 
@@ -1416,6 +1458,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_INJECT_CROSS_DIST` | `14.0` | Tighter cutoff for other-directory chunks (near-exact only) |
 | `AGENT_HISTORY_INJECT_MAX_AGE` | – | Never inject an excerpt older than this span, e.g. `365d` |
 | `AGENT_HISTORY_INJECT_RECENCY` | – | Order injection candidates by relevance x recency with this half-life, e.g. `90d` |
+| `AGENT_HISTORY_PR_LOOKUP` | on | `0`, `false`, `off` or `no` (case-insensitive) disables [PR lookup](#finding-a-pull-request) in hybrid relevance search |
 | `AGENT_HISTORY_SUPERSEDE_HINTS` | on | `0` turns off the "possibly superseded" hints everywhere |
 | `AGENT_HISTORY_AUTO_BACKUP` | on | `0` skips the automatic backups (see [Backups](#backups-and-integrity-checks)); the operation then runs without one |
 | `AGENT_HISTORY_BACKUP_DIR` | `$AGENT_HISTORY_HOME/backups` | Where backups go; each data home (tenant) gets its own folder there |
