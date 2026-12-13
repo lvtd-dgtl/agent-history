@@ -28,8 +28,8 @@ def write(path, *items):
 
 
 def test_clock_labels_and_topic_clusters(tmp_path):
-    path = write(tmp_path / "questions", item(since="24h", until="now"),
-                 item(group="pr"), item(topic="another"))
+    path = write(tmp_path / "questions", item(since="24h", until="now", topic=0),
+                 item(group="pr", topic=0), item(topic="another"))
     now = timeaxis.instant(runner.CLOCK)
     queries = runner.questions(path, now)
     assert queries[0]["window"] == timeaxis.Window(now - 86400, now)

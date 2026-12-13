@@ -64,7 +64,9 @@ def questions(path, now):
             raise Invalid(f'missing group on line {q["line"]}')
         if not all("session" in e and "text" in e for e in q["expect"]):
             raise Invalid(f'expected session and text on line {q["line"]}')
-        topic = raw.get("topic") or raw.get("topic_id") or group
+        topic = raw.get("topic", raw.get("topic_id"))
+        if topic is None or topic == "":
+            topic = group
         q["group"] = group
         q["topic"] = topics.setdefault(topic, len(topics))
     return queries
@@ -326,6 +328,8 @@ def main(argv=None):
     parser.add_argument("--now", default=CLOCK, help="fixed ISO datetime")
     parser.add_argument("--identifier-group", action="append")
     args = parser.parse_args(argv)
+    if args.output.exists():
+        parser.error("choose a new output file")
     os.environ.update(OLLAMA_URL=ENDPOINT, AGENT_HISTORY_MODEL=MODEL, NO_PROXY="*",
                       no_proxy="*", TZ="America/Chicago")
     time.tzset()
