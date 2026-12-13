@@ -12,10 +12,11 @@ remote-control `session_…` id. Linked sessions are shown as one.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import sys
 
-from . import config, remote, search, sessions, store
+from . import config, remote, search, sessions, store, timeaxis
 
 PER_CHUNK_CHARS = 2000
 
@@ -36,11 +37,26 @@ def rows_for(target: str, *, around: str | None = None,
         return []
 
     if around and len(rows) > limit:
-        # Centre the window on the chunk nearest the given timestamp.
-        centre = max(
-            range(len(rows)),
-            key=lambda i: _prefix_len(rows[i][4] or "", around),
-        )
+        # A minute-precision anchor denotes the whole minute. Unknown-zone
+        # rows can only be compared by their wall-clock values.
+        def distance(stamp: str | None) -> float:
+            try:
+                target = datetime.datetime.fromisoformat(around.replace("Z", "+00:00"))
+                value = datetime.datetime.fromisoformat((stamp or "").replace("Z", "+00:00"))
+                if target.tzinfo is None or value.tzinfo is None:
+                    target = target.replace(tzinfo=None)
+                    value = value.replace(tzinfo=None)
+                seconds = (value - target).total_seconds()
+                clock = around.split("T", 1)[-1].split("+", 1)[0].split("-", 1)[0].rstrip("Z")
+                if clock.count(":") == 1 and 0 <= seconds < 60:
+                    return 0
+                return abs(seconds)
+            except (ValueError, OverflowError):
+                return float("inf")
+
+        centre = min(range(len(rows)), key=lambda i: distance(rows[i][4]))
+        if distance(rows[centre][4]) == float("inf"):
+            centre = max(range(len(rows)), key=lambda i: _prefix_len(rows[i][4] or "", around))
         start = max(0, min(centre - limit // 2, len(rows) - limit))
         rows = rows[start:start + limit]
     elif len(rows) > limit:
@@ -68,7 +84,7 @@ def rows_for(target: str, *, around: str | None = None,
 
 def run(target: str, *, around: str | None = None, limit: int = 40,
         as_json: bool = False, where: str | None = None,
-        tenant: str | None = None) -> int:
+        tenant: str | None = None, tz: str = "utc") -> int:
     """``where`` is None (local first, then the hub), "local", or "hub"."""
     configured = config.remote_url()
     if where == "hub" and not configured:
@@ -85,13 +101,22 @@ def run(target: str, *, around: str | None = None, limit: int = 40,
         rows = rows_for(target, around=around, limit=limit)
     if not rows and configured and where != "local":
         # A hit from another machine is not in the local index; the hub has it.
+        if tz == "local" and not as_json:
+            try:
+                rows = remote.query_json(remote.show_args(
+                    target, around=around, limit=limit, as_json=True, tenant=tenant))
+            except remote.RemoteError as exc:
+                print(f"error: hub show failed: {exc}", file=sys.stderr)
+                return 1
+            resolved = rows[0].get("tenant") if rows else None
+            return render(target, rows, as_json=False, tenant=resolved or tenant, tz=tz)
         return remote.passthrough(remote.show_args(
             target, around=around, limit=limit, as_json=as_json, tenant=tenant))
-    return render(target, rows, as_json=as_json)
+    return render(target, rows, as_json=as_json, tz=tz)
 
 
 def render(target: str, rows: list[dict], *, as_json: bool,
-           tenant: str | None = None) -> int:
+           tenant: str | None = None, tz: str = "utc") -> int:
     """Print a conversation. ``tenant`` is labelled when a hub serves several."""
     if not rows:
         print(f"(nothing indexed for {target!r} — pass an origin path or "
@@ -114,7 +139,7 @@ def render(target: str, rows: list[dict], *, as_json: bool,
     print(f"origin: {first['file']}")
     print()
     for row in rows:
-        stamp = (row["timestamp"] or "")[:19]
+        stamp = timeaxis.display(row["timestamp"], tz)
         print(f"[{stamp}] {row['role']}{search.sub_label(row)}:")
         for line in row["text"][:PER_CHUNK_CHARS].splitlines():
             print(f"  {line}")

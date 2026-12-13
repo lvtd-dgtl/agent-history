@@ -308,6 +308,7 @@ def run(
     sort: str = "relevance",
     full: bool = False,
     as_json: bool = False,
+    tz: str = "utc",
     where: str | None = None,
     tenant: str | None = None,
     window: timeaxis.Window | None = None,
@@ -334,25 +335,25 @@ def run(
                    min_chars=min_chars, per_session=per_session)
 
     if side == "hub":
-        if len(store.agent_set(agent)) < 2:
+        if len(store.agent_set(agent)) < 2 and (as_json or tz != "local"):
             return remote.passthrough(remote.search_args(
                 query, full=full, as_json=as_json, tenant=tenant, **options))
         # An agent list is asked one agent at a time (see _hub_results), so
         # the hub's answers are merged and printed here.
         try:
-            hub = _hub_results(query, full=full, tenant=tenant, **options)
+            hub = _hub_results(query, full=True, tenant=tenant, **options)
         except remote.RemoteError as exc:
             print(f"error: hub search failed: {exc}", file=sys.stderr)
             return 1
-        return emit(hub, full=full, as_json=as_json)
+        return emit(hub, full=full, as_json=as_json, tz=tz)
 
     results = search_rows(query, **options)
     if side == "both":
         results = _merge_hub(query, results, full=full, tenant=tenant, **options)
-    return emit(results, full=full, as_json=as_json)
+    return emit(results, full=full, as_json=as_json, tz=tz)
 
 
-def emit(results: list[dict], *, full: bool, as_json: bool) -> int:
+def emit(results: list[dict], *, full: bool, as_json: bool, tz: str = "utc") -> int:
     """Print results as JSON or the human format. A tenant is labelled only
     when the results span more than one — one tenant is just "the index".
     Supersession hints are worked out here, over the final list, so a merged
@@ -368,7 +369,7 @@ def emit(results: list[dict], *, full: bool, as_json: bool) -> int:
 
     label = len({r["tenant"] for r in results if r.get("tenant")}) > 1
     for position, result in enumerate(results, 1):
-        _print_row(position, result, full, label_tenant=label)
+        _print_row(position, result, full, label_tenant=label, tz=tz)
     return 0
 
 
@@ -469,7 +470,7 @@ def fuse(lists: list[list[dict]], *, sort: str, k: int,
 _HUB_DEFAULTS = {"agent": "?", "file": "", "session_id": "",
                  "session_uid": None, "cwd": "",
                  "timestamp": "", "role": "?", "machine": "hub",
-                 "distance": None}
+                 "score": None, "distance": None}
 
 
 def _as_dict(row: tuple) -> dict:
@@ -513,7 +514,7 @@ def sub_label(row: dict) -> str:
 
 
 def _print_row(position: int, result: dict, full: bool,
-               label_tenant: bool = False) -> None:
+               label_tenant: bool = False, tz: str = "utc") -> None:
     if result.get("role") == facts.ROLE:
         ranking = "fact"
     elif result.get("recency") is not None and result["score"] is not None:
@@ -524,7 +525,7 @@ def _print_row(position: int, result: dict, full: bool,
         ranking = f"dist={result['distance']:.2f}"
     else:
         ranking = "text-match"
-    timestamp = (result["timestamp"] or "")[:16]
+    timestamp = timeaxis.display(result["timestamp"], tz, precision="minutes")
     where = ""
     if result.get("machine") and result["machine"] != config.machine_id():
         where = f"  @{result['machine']}"

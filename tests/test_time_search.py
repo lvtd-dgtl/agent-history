@@ -177,3 +177,16 @@ def test_serve_ssh_accepts_the_time_flags(tmp_path, monkeypatch, fake_embed, cap
     assert [r["timestamp"] for r in rows] == [OLD]
     assert serve_ssh.run("kim", "search --since nonsense x") == serve_ssh.REJECTED
     capsys.readouterr()
+
+
+def test_search_displays_zone_and_preserves_source_timestamp(db, capsys):
+    stamp = "2026-01-01T01:15:00+05:30"
+    put(db, "crossmidnight", stamp)
+    args = ["search", "crossmidnight", "--mode", "text"]
+    assert cli.main(args) == 0
+    assert "2025-12-31T19:45Z" in capsys.readouterr().out
+    assert cli.main([*args, "--tz", "local"]) == 0
+    local = datetime.datetime.fromisoformat(stamp).astimezone()
+    assert local.isoformat(timespec="minutes") in capsys.readouterr().out
+    assert cli.main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["timestamp"] == stamp

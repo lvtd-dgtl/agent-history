@@ -257,6 +257,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "show", help="print the conversation a search hit belongs to")
     ctx.add_argument("target",
                      help="an origin path or session id, as printed by search")
+    for command in (find, ctx):
+        command.add_argument("--tz", choices=("local", "utc"), default="utc",
+                             help="display timezone for text output (default UTC)")
     ctx.add_argument("--around", metavar="TIMESTAMP",
                      help="centre the window on this timestamp instead of the end")
     ctx.add_argument("--limit", type=int, default=40,
@@ -1078,6 +1081,7 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             return search.run(
                 " ".join(args.query),
                 window=window,
+                tz=args.tz,
                 recency=half_life,
                 roles=args.roles,
                 exclude_agent=args.exclude_agent,
@@ -1097,7 +1101,7 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 tenant=args.tenant,
             )
         if args.command == "show":
-            return show.run(args.target, around=args.around,
+            return show.run(args.target, around=args.around, tz=args.tz,
                             limit=args.limit, as_json=args.as_json,
                             where=args.where, tenant=args.tenant)
         if args.command == "ship":

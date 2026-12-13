@@ -202,7 +202,8 @@ $ agent-history eval queries.jsonl --mode all      # hit@1, recall@k, MRR
 $ agent-history sessions                    # the 20 most recently active sessions
 $ agent-history sessions -n 50 --cwd myapp  # more, from one directory (--json too)
 $ agent-history show <session-or-origin>    # the conversation around a hit
-$ agent-history show s1 --around 2026-06-14T22:03  # centred on a timestamp
+$ agent-history show s1 --around 2026-06-14T22:03Z  # UTC or an explicit offset
+$ agent-history show s1 --tz local         # search and show default to UTC
 $ agent-history serve                       # web viewer at http://127.0.0.1:8127
 
 $ agent-history ship                        # send redacted records to the hub
@@ -390,6 +391,10 @@ $ agent-history fact forget lvtd-fleet-1 --yes   # delete its rows on this machi
 All four apply over the hub too: the window and half-life travel to the hub
 as absolute UTC instants (so the hub's time zone does not matter), and are
 only sent when used, so an older hub still answers every other search.
+
+Search and show leave timestamps without an offset unchanged. A remote
+record may have been written in a different time zone, so its local clock
+time alone cannot tell us the UTC time.
 
 ## Context injection (on by default)
 
