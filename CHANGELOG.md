@@ -11,6 +11,16 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Fixed
+- `eval` credits a hit when the expected `session` names the same
+  conversation another way. Search reports the canonical uid, so an
+  expectation that named a merged-away uid, the raw id of a merged session,
+  an export alias or a remote-control bridge id (`cse_…` / `session_…`) was
+  scored a miss. Each expected session is now resolved to its canonical uid
+  once, read-only, against the index being evaluated; an id that does not
+  resolve (or is ambiguous, like `memory:MEMORY`) is still compared as
+  written. A fork is still a different conversation from its parent.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

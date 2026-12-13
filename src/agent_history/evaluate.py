@@ -22,6 +22,13 @@ match: ``text`` (substring), ``session`` (the session id or uid), ``agent``,
 ``file`` (the origin path or its tail). Optional per-query ``cwd``, ``agent``,
 ``since``, ``until`` narrow the search exactly as the CLI flags do.
 
+A ``session`` may be any name the index knows the conversation by: a uid,
+a raw source id, or an alias (a merged-away uid, a remote-control bridge id,
+an export id). Search reports the canonical uid, so each expected session is
+resolved to its canonical uid once, against the index being evaluated, and
+compared with that; an id that does not resolve is compared as written. A
+fork is a different conversation and is never credited to its parent.
+
 Nothing is sent anywhere: the queries run against this machine's index.
 """
 from __future__ import annotations
@@ -30,7 +37,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import embed, search, store, timeaxis
+from . import embed, search, sessions, store, timeaxis
 
 
 class EvalError(ValueError):
@@ -84,14 +91,33 @@ def _valid_expectation(value) -> bool:
                     for k, v in value.items()))
 
 
-def matches(hit: dict, expectation: dict) -> bool:
-    """Whether one result satisfies every field of one expectation."""
+def resolve_sessions(db, queries: list[dict]) -> dict[str, str]:
+    """Each expected ``session`` that resolves in ``db``, mapped to its
+    canonical uid. Read-only; ids that do not resolve are left out."""
+    canon: dict[str, str] = {}
+    for q in queries:
+        for e in q["expect"]:
+            wanted = e.get("session")
+            if wanted and wanted not in canon:
+                uid = sessions.resolve_session(db, wanted)
+                if uid:
+                    canon[wanted] = uid
+    return canon
+
+
+def matches(hit: dict, expectation: dict, canon: dict | None = None) -> bool:
+    """Whether one result satisfies every field of one expectation.
+    ``canon`` maps expected session ids to canonical uids (resolve_sessions);
+    a hit's ``session_uid`` is already canonical."""
     for field, wanted in expectation.items():
         if field == "text":
             if wanted.lower() not in (hit.get("text") or "").lower():
                 return False
         elif field == "session":
-            if wanted not in (hit.get("session_id"), hit.get("session_uid")):
+            if wanted in (hit.get("session_id"), hit.get("session_uid")):
+                continue
+            uid = (canon or {}).get(wanted)
+            if not uid or uid != hit.get("session_uid"):
                 return False
         elif field == "agent":
             if hit.get("agent") != wanted:
@@ -103,10 +129,11 @@ def matches(hit: dict, expectation: dict) -> bool:
     return True
 
 
-def first_rank(hits: list[dict], expect: list[dict]) -> int | None:
+def first_rank(hits: list[dict], expect: list[dict],
+               canon: dict | None = None) -> int | None:
     """1-based rank of the first hit matching any expectation, or None."""
     for rank, hit in enumerate(hits, 1):
-        if any(matches(hit, e) for e in expect):
+        if any(matches(hit, e, canon) for e in expect):
             return rank
     return None
 
@@ -123,10 +150,12 @@ def score(ranks: list[int | None], k: int) -> dict:
 
 
 def evaluate(queries: list[dict], *, k: int, mode: str,
-             recency: float | None = None, filters: dict | None = None) -> dict:
+             recency: float | None = None, filters: dict | None = None,
+             canon: dict | None = None) -> dict:
     """Run every query in one configuration and score it. ``filters`` are
     search_rows' row filters (roles, subagents, per_session, ...), applied
-    to every query — the way to try a default before adopting it."""
+    to every query — the way to try a default before adopting it.
+    ``canon`` is resolve_sessions() over the same queries."""
     filters = filters or {}
     ranks: list[int | None] = []
     errors = 0
@@ -141,7 +170,7 @@ def evaluate(queries: list[dict], *, k: int, mode: str,
             errors += 1
             ranks.append(None)
             continue
-        ranks.append(first_rank(hits, q["expect"]))
+        ranks.append(first_rank(hits, q["expect"], canon))
     return {"mode": mode, "recency": recency, **score(ranks, k),
             "errors": errors, "ranks": ranks}
 
@@ -159,10 +188,15 @@ def run(path: str, *, k: int = 10, mode: str = "hybrid", recency: str | None = N
         print("error: -k must be at least 1", file=sys.stderr)
         return 1
     try:
-        chunks = store.stats(store.open_for_read(check_model=False)).get("total")
+        db = store.open_for_read(check_model=False)
     except store.StoreError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    try:
+        chunks = store.stats(db).get("total")
+        canon = resolve_sessions(db, queries)
+    finally:
+        db.close()
 
     modes = list(search.MODES) if mode == "all" else [mode]
     configs = [(m, None) for m in modes]
@@ -170,7 +204,7 @@ def run(path: str, *, k: int = 10, mode: str = "hybrid", recency: str | None = N
         configs += [(m, half_life) for m in modes]
     active = {name: value for name, value in (filters or {}).items()
               if value and value != "include"}
-    results = [evaluate(queries, k=k, mode=m, recency=r, filters=active)
+    results = [evaluate(queries, k=k, mode=m, recency=r, filters=active, canon=canon)
                for m, r in configs]
 
     if as_json:

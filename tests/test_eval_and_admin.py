@@ -210,3 +210,102 @@ def test_a_held_token_lock_refuses_instead_of_racing(tmp_path, monkeypatch):
             mcp_auth.rotate_token("router-read")
     assert path.read_text() == before, "nothing was written while the lock was held"
     assert mcp_auth.rotate_token("router-read")
+
+
+# --- eval: expected sessions resolve through aliases ---------------------------------
+
+SUFFIX = "01AbCdEfGhJkLmNpQrStUvWx"
+
+
+@pytest.fixture
+def aliased(fake_embed):
+    """An index where search reports canonical uids that the queries file may
+    name some other way: a merged-away session, an export alias, a remote-control
+    bridge id, a fork (a different conversation) and an ambiguous memory id."""
+    from agent_history import sessions
+
+    db, _ = store.open_for_write()
+    put(db, "the early half of the teleport conversation about the cache warmer",
+        session="early", ts="2026-01-01T00:00:00Z")
+    put(db, "the teleported copy settled the zebra crossing migration plan",
+        session="late", ts="2026-02-01T00:00:00Z")
+    put(db, "the parent session chose the lighthouse deploy window",
+        session="parent")
+    put(db, "the forked child picked the walrus rollback strategy",
+        session="child")
+    for project, text in (("a", "alpha durable memory names the ferret budget"),
+                          ("b", "beta durable memory names the otter budget")):
+        store.insert_chunk(
+            db, agent="claude-code", origin=f"/p/{project}/memory/MEMORY.md",
+            session_id="memory:MEMORY", cwd="/w", timestamp="2026-06-01T00:00:00Z",
+            role="assistant", text=text,
+            content_hash=hashlib.sha256(text.encode()).hexdigest(),
+            vector=embed.embed(text))
+    uid = {sid: sessions.resolve_session(db, sid)
+           for sid in ("early", "late", "parent", "child")}
+    assert sessions.merge(db, uid["late"], uid["early"]) == uid["early"]
+    sessions.link_alias(db, uid["early"], "export", "claude-ai-export-1")
+    sessions.link_bridge(db, uid["early"], f"cse_{SUFFIX}")
+    sessions.link_fork(db, uid["child"], uid["parent"])
+    db.commit()
+    db.close()
+    return uid
+
+
+def ranks_for(tmp_path, capsys, lines):
+    path = write(tmp_path, lines)
+    assert cli.main(["eval", path, "--mode", "text", "-k", "3", "--json"]) == 0
+    (result,) = json.loads(capsys.readouterr().out)["results"]
+    return result["ranks"]
+
+
+@needs_vec
+@pytest.mark.parametrize("name", [
+    "late-uid",           # the merged-away uid of the session that holds the answer
+    "early",              # the raw source id of the session it was merged into
+    "early-uid",          # the canonical uid itself (always worked)
+    "claude-ai-export-1",  # an export alias
+    f"session_{SUFFIX}",  # either half of a remote-control bridge pair
+    f"cse_{SUFFIX}",
+])
+def test_an_expected_session_matches_under_any_of_its_names(aliased, tmp_path,
+                                                            capsys, name):
+    session = {"late-uid": aliased["late"], "early-uid": aliased["early"]}.get(name, name)
+    ranks = ranks_for(tmp_path, capsys, [json.dumps(
+        {"query": "zebra crossing migration", "expect": {"session": session}})])
+    assert ranks == [1]
+
+
+@needs_vec
+def test_a_fork_is_not_its_parent(aliased, tmp_path, capsys):
+    # A fork is a different conversation: naming one never credits the other.
+    ranks = ranks_for(tmp_path, capsys, [
+        json.dumps({"query": "walrus rollback strategy",
+                    "expect": {"session": aliased["parent"]}}),
+        json.dumps({"query": "lighthouse deploy window",
+                    "expect": {"session": "child"}}),
+        json.dumps({"query": "walrus rollback strategy",
+                    "expect": {"session": "child"}}),
+    ])
+    assert ranks == [None, None, 1]
+
+
+@needs_vec
+def test_an_unresolvable_session_still_matches_literally(aliased, tmp_path, capsys):
+    # memory:MEMORY names two sessions, so it resolves to neither; the raw id
+    # on the hit still counts, as it always did.
+    ranks = ranks_for(tmp_path, capsys, [
+        json.dumps({"query": "ferret budget", "expect": {"session": "memory:MEMORY"}}),
+        json.dumps({"query": "ferret budget", "expect": {"session": "never-indexed"}}),
+    ])
+    assert ranks == [1, None]
+
+
+def test_matches_compares_canonical_uids_when_given():
+    hit = {"text": "t", "session_id": "late", "session_uid": "U-early"}
+    canon = {"export-1": "U-early", "other": "U-other"}
+    assert not evaluate.matches(hit, {"session": "export-1"})
+    assert evaluate.matches(hit, {"session": "export-1"}, canon)
+    assert not evaluate.matches(hit, {"session": "other"}, canon)
+    assert evaluate.matches(hit, {"session": "late"}, canon)  # literal still counts
+    assert evaluate.first_rank([{"text": "x"}, hit], [{"session": "export-1"}], canon) == 2
