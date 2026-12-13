@@ -10,6 +10,11 @@ here for context; the repository history was squashed before publication, so
 they have no corresponding tags.
 
 ## [Unreleased]
+### Changed
+- Hybrid relevance search now looks for exact pull request links when
+  a query names one PR by `owner/repo#123` or GitHub URL. It favors
+  assistant replies and respects the usual search filters. Set
+  `AGENT_HISTORY_PR_LOOKUP=0` to restore the previous ranking.
 
 ## [0.21.1] — 2026-12-11
 

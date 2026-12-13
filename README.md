@@ -49,6 +49,13 @@ exact identifiers embeddings are bad at (`os error 11001`, a function name);
 the rankings are fused. `--mode text` needs no Ollama at all, and hybrid
 degrades to it gracefully when the embedder is down.
 
+For a single qualified pull request (`owner/repo#123` or a GitHub PR URL),
+hybrid relevance search also looks for the literal `owner/repo/pull/123`
+in indexed text. It puts verified matches first, preferring assistant
+replies. The lookup skips promotion if it finds 17 or more raw matches or
+more than eight verified chunks. A bare `#123`, `--sort newest` and the
+text and vector modes keep their usual ranking.
+
 **What was true when.** Search takes a time window (`--since`, `--until`,
 `--as-of`) and an opt-in recency half-life; curated **facts** keep the
 current value of a thing with what it replaced; and a hit that a newer hit
@@ -1416,6 +1423,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_INJECT_CROSS_DIST` | `14.0` | Tighter cutoff for other-directory chunks (near-exact only) |
 | `AGENT_HISTORY_INJECT_MAX_AGE` | – | Never inject an excerpt older than this span, e.g. `365d` |
 | `AGENT_HISTORY_INJECT_RECENCY` | – | Order injection candidates by relevance x recency with this half-life, e.g. `90d` |
+| `AGENT_HISTORY_PR_LOOKUP` | on | Set `AGENT_HISTORY_PR_LOOKUP=0` to disable the qualified PR lookup in hybrid relevance search |
 | `AGENT_HISTORY_SUPERSEDE_HINTS` | on | `0` turns off the "possibly superseded" hints everywhere |
 | `AGENT_HISTORY_AUTO_BACKUP` | on | `0` skips the automatic backups (see [Backups](#backups-and-integrity-checks)); the operation then runs without one |
 | `AGENT_HISTORY_BACKUP_DIR` | `$AGENT_HISTORY_HOME/backups` | Where backups go; each data home (tenant) gets its own folder there |

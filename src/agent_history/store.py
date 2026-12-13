@@ -624,6 +624,27 @@ def _match(db: sqlite3.Connection, match: str, limit: int, *,
                        filters=filters)}
 
 
+_PR_RAW_LIMIT = 17  # the last row signals overflow, even if filtered out
+
+
+def _pr_matches(db: sqlite3.Connection, key: tuple[str, str],
+                narrowing: dict) -> Iterable[tuple[int, tuple]]:
+    """One FTS phrase, bounded before visibility filters or verification."""
+    repo, number = key
+    # Unlike _match, skip BM25 sorting so SQLite can stop at the sentinel.
+    rows = db.execute(
+        f"SELECT c.id, {_ROW_COLS} FROM fts_chunks f "
+        "JOIN chunks c ON c.id = f.rowid WHERE fts_chunks MATCH ? LIMIT ?",
+        (_quote(f"{repo}/pull/{number}"), _PR_RAW_LIMIT),
+    ).fetchall()
+    if len(rows) == _PR_RAW_LIMIT:
+        return
+    for match in rows:
+        row = match[1:]
+        if _filter([row], **narrowing):
+            yield match[0], row
+
+
 def hybrid_query(
     db: sqlite3.Connection,
     vector: bytes,
@@ -636,12 +657,14 @@ def hybrid_query(
     exclude_machine: Iterable[str] | None = None,
     window: timeaxis.Window | None = None,
     filters: Filters | None = None,
+    lookup_pr: bool = False,
 ) -> list[tuple]:
     """Merge vector and full-text rankings with reciprocal rank fusion.
 
     Each list contributes 1/(60+rank) per hit; a chunk found by both ranks
-    above one found by either alone. Returns rows shaped like query() with an
-    RRF score appended: (..., distance | None, score).
+    above one found by either alone. Returns rows shaped like query() with a
+    score appended: (..., distance | None, score). With a qualified PR key,
+    verified matches can lead the fused list before truncation to k.
 
     Both lists are pulled much deeper than k: a chunk that is only middling
     in each list (say rank 30 in both) should beat one that tops a single
@@ -666,6 +689,12 @@ def hybrid_query(
             scored[key] = [None, 1.0 / (60 + rank)]
 
     merged = sorted(scored.items(), key=lambda item: -item[1][1])
+    if lookup_pr:
+        from . import pr_lookup
+        pr_key = pr_lookup.reference(query_text) if pr_lookup.enabled() else None
+        if pr_key is not None:
+            matches = _pr_matches(db, pr_key, narrowing)
+            merged = pr_lookup.promote(merged, pr_key, matches)
     return [(*key, distance, score) for key, (distance, score) in merged[:k]]
 
 
