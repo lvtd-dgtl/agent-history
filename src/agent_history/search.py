@@ -341,7 +341,7 @@ def run(
         # An agent list is asked one agent at a time (see _hub_results), so
         # the hub's answers are merged and printed here.
         try:
-            hub = _hub_results(query, full=full, tenant=tenant, **options)
+            hub = _hub_results(query, full=True, tenant=tenant, **options)
         except remote.RemoteError as exc:
             print(f"error: hub search failed: {exc}", file=sys.stderr)
             return 1

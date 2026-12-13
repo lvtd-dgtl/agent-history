@@ -12,6 +12,7 @@ remote-control `session_…` id. Linked sessions are shown as one.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import sys
 
@@ -36,15 +37,26 @@ def rows_for(target: str, *, around: str | None = None,
         return []
 
     if around and len(rows) > limit:
-        # Centre the window on the chunk nearest the given timestamp.
-        anchor = timeaxis.instant(around)
-        if anchor == float("-inf"):
-            # Retain prefix matching for partial timestamps.
-            centre = max(range(len(rows)),
-                         key=lambda i: _prefix_len(rows[i][4] or "", around))
-        else:
-            centre = min(range(len(rows)),
-                         key=lambda i: abs(timeaxis.instant(rows[i][4]) - anchor))
+        # A minute-precision anchor denotes the whole minute. Unknown-zone
+        # rows can only be compared by their wall-clock values.
+        def distance(stamp: str | None) -> float:
+            try:
+                target = datetime.datetime.fromisoformat(around.replace("Z", "+00:00"))
+                value = datetime.datetime.fromisoformat((stamp or "").replace("Z", "+00:00"))
+                if target.tzinfo is None or value.tzinfo is None:
+                    target = target.replace(tzinfo=None)
+                    value = value.replace(tzinfo=None)
+                seconds = (value - target).total_seconds()
+                clock = around.split("T", 1)[-1].split("+", 1)[0].split("-", 1)[0].rstrip("Z")
+                if clock.count(":") == 1 and 0 <= seconds < 60:
+                    return 0
+                return abs(seconds)
+            except (ValueError, OverflowError):
+                return float("inf")
+
+        centre = min(range(len(rows)), key=lambda i: distance(rows[i][4]))
+        if distance(rows[centre][4]) == float("inf"):
+            centre = max(range(len(rows)), key=lambda i: _prefix_len(rows[i][4] or "", around))
         start = max(0, min(centre - limit // 2, len(rows) - limit))
         rows = rows[start:start + limit]
     elif len(rows) > limit:
