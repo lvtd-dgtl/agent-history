@@ -12,7 +12,7 @@ URL = "https://github.com/org-one/my_repo.js/pull/77"
 
 
 @pytest.mark.parametrize("text", [
-    KEY, URL, URL + "/files", "PR #77 in org-one/my_repo.js",
+    KEY, URL, URL + "/files", "PR #77 in org-one/my_repo.js.",
     "org-one/my_repo.js PR 77", "org-one/my_repo.js: pull request #77",
     f"({URL}). See {KEY}", f"PR #77. {URL}",
 ])

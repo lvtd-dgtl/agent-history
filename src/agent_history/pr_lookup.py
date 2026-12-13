@@ -17,7 +17,7 @@ MAX_VERIFIED = 8
 
 # A bare number, repository name without an owner, or suffix of a longer
 # path/URL cannot supply identity. Preserve case even though FTS folds it.
-_REPO = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}"
+_REPO = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{0,99}[a-zA-Z0-9_-]"
 _PR = r"(?i:PR|pull\s+request)"
 _REF = re.compile(
     rf"""(?<![\w./~$@\\%-])
@@ -42,7 +42,7 @@ def reference(text: str, *, evidence: bool = False) -> tuple[str, str] | None:
             continue
         repo = m["url"] or m["repo"] or m["owner"]
         number = m["num"] or m["number"] or m["reverse"]
-        if (number.startswith("0") or repo.endswith(".")
+        if (number.startswith("0") or "-/" in repo
                 or ".." in repo or graph_pilot._UNSAFE.search(repo)):
             return None
         keys.add((repo, number))
@@ -54,7 +54,8 @@ def reference(text: str, *, evidence: bool = False) -> tuple[str, str] | None:
             or redact.spans(text)):
         return None
     for word in text.split():
-        if graph_pilot._UNSAFE.search(word.strip("()[]<>,;:'\"\x60./")):
+        path = word.strip("()[]<>,;:'\"\x60/").replace("\\", "/")
+        if ("/" in path or "." in path) and graph_pilot._UNSAFE.search(path.rstrip(".")):
             return None
     return key
 
