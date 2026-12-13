@@ -11,10 +11,22 @@ they have no corresponding tags.
 
 ## [Unreleased]
 ### Changed
-- Hybrid relevance search now looks for exact pull request links when
-  a query names one PR by `owner/repo#123` or GitHub URL. It favors
-  assistant replies and respects the usual search filters. Set
-  `AGENT_HISTORY_PR_LOOKUP=0` to restore the previous ranking.
+- Hybrid relevance search now [finds one PR](README.md#finding-a-pull-request)
+  by `owner/repo#123`, `owner/repo PR 123`, `PR #123 in owner/repo`,
+  `#123 (owner/repo)`, `owner/repo/pull/123` or a GitHub URL (optional
+  `www.`, case-insensitive host, optional `/files`, `/commits` or `/checks`).
+  `PR` and `pull request` take an optional `#`. Before the repo, the
+  reference can use `in`, `for`, `on`, `of`, `from` or no connecting word.
+  Owner and repo case must match the literal indexed `owner/repo/pull/123`.
+  The lookup skips queries over 512 characters, chunks over 1,500 characters,
+  ambiguous references, redaction markers, likely secrets and sensitive or
+  home paths. At 17 raw matches (including rows outside your filters) or
+  over eight verified chunks, the original ranking stands.
+  Verified hits favor assistant replies and score 1.00 to 0.93, enough to
+  lead ordinary hits for about five recency half-lives. A local and hub
+  merge scores each list by rank again, breaking ties by time.
+  Set `AGENT_HISTORY_PR_LOOKUP` to `0`, `false`, `off` or `no` in any case
+  to disable it.
 
 ## [0.21.1] — 2026-12-11
 

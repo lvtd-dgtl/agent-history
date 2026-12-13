@@ -5,10 +5,10 @@ import os
 import re
 from typing import Iterable
 
-from . import redact, timeaxis
+from . import redact, textproc, timeaxis
 
 MAX_VERIFIED = 8
-FUSED_LIMIT = 64
+MAX_QUERY_CHARS = 512
 
 # A bare number, repository name without an owner, or suffix of a longer
 # path/URL cannot supply identity. Preserve case even though FTS folds it.
@@ -17,7 +17,7 @@ _PR = r"(?i:PR|pull\s+request)"
 _REF = re.compile(
     rf"""(?<![\w./~$@\\%-])
     (?:
-        (?:(?:https?://)?github\.com/)?(?P<url>{_REPO})/pull/(?P<num>[0-9]+)
+        (?:(?ai:(?:https?://)?(?:www\.)?github\.com)/)?(?P<url>{_REPO})/pull/(?P<num>[0-9]+)
             (?:/(?:files|commits|checks))?/?
       | (?P<repo>{_REPO})(?:[:,\s]*\#|[:,\s]+{_PR}\s*\#?)(?P<number>[0-9]+)
       | (?:{_PR}\s*\#?|\#)(?P<reverse>[0-9]+)\s+(?:(?i:in|for|on|of|from)\s+)?\(?(?P<owner>{_REPO})
@@ -31,14 +31,19 @@ _UNSAFE = re.compile(
     r"[^/]*[._-](?:credentials?|secrets?|tokens?|private[_-]?key)\.)"
     r"|\.(?:pem|key|p8|p12|pfx|jks|kdbx|env)$)")
 _MARKER = re.compile(r"(?i)[\[<]redacted\b")
+_SLUG_PREFIX = re.compile(r"/(?:env|token)-(?=[a-z]+(?:-[a-z]+)*$)")
 
 
 def enabled() -> bool:
-    return os.environ.get("AGENT_HISTORY_PR_LOOKUP", "1").strip() != "0"
+    return os.environ.get("AGENT_HISTORY_PR_LOOKUP", "1").strip().lower() not in (
+        "0", "false", "no", "off")
 
 
 def reference(text: str, *, evidence: bool = False) -> tuple[str, str] | None:
     """One unambiguous key. Evidence must contain the literal /pull/N form."""
+    # Never truncate: a conflicting key or a secret could be in the tail.
+    if len(text) > (textproc.MAX_CHUNK_CHARS if evidence else MAX_QUERY_CHARS):
+        return None
     keys = set()
     bare = set()
     literal = False
@@ -48,8 +53,7 @@ def reference(text: str, *, evidence: bool = False) -> tuple[str, str] | None:
             continue
         repo = m["url"] or m["repo"] or m["owner"]
         number = m["num"] or m["number"] or m["reverse"]
-        if (number.startswith("0") or "-/" in repo
-                or ".." in repo or _UNSAFE.search(repo)):
+        if number.startswith("0") or "-/" in repo or ".." in repo:
             return None
         keys.add((repo, number))
         literal |= bool(m["url"])
@@ -57,8 +61,16 @@ def reference(text: str, *, evidence: bool = False) -> tuple[str, str] | None:
         return None
     key = keys.pop()
     if (bare - {key[1]} or _MARKER.search(text) or _HOME.search(text)
-            or redact.spans(text)):
+            or redact.looks_sensitive(text)):
         return None
+    # In a qualified reference, env-config and token-service are plausible
+    # repo names. Still check the owner, suffix and every unrelated path.
+    repo = key[0]
+    path = _SLUG_PREFIX.sub("/", repo)
+    if _UNSAFE.search(path):
+        return None
+    if path != repo:
+        text = _REF.sub(lambda m: m[0].replace(repo, path), text)
     for word in text.split():
         path = word.strip("()[]<>,;:'\"\x60/").replace("\\", "/")
         if ("/" in path or "." in path) and _UNSAFE.search(path.rstrip(".")):
@@ -91,4 +103,5 @@ def promote(merged: list, key: tuple[str, str], matches: Iterable[tuple[int, tup
     # four-place rounding. Keep distances when a promoted row had one.
     prefix = [(row, [stock[row][1] if row in stock else None, 1.0 - i / 100])
               for i, row in enumerate(sorted(verified, key=order))]
-    return (prefix + [item for item in merged if item[0] not in verified])[:FUSED_LIMIT]
+    # hybrid_query owns the cutoff, including recency and per-session refills.
+    return prefix + [item for item in merged if item[0] not in verified]

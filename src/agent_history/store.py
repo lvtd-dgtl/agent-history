@@ -632,11 +632,14 @@ def _pr_matches(db: sqlite3.Connection, key: tuple[str, str],
     """One FTS phrase, bounded before visibility filters or verification."""
     repo, number = key
     # Unlike _match, skip BM25 sorting so SQLite can stop at the sentinel.
-    rows = db.execute(
-        f"SELECT c.id, {_ROW_COLS} FROM fts_chunks f "
-        "JOIN chunks c ON c.id = f.rowid WHERE fts_chunks MATCH ? LIMIT ?",
-        (_quote(f"{repo}/pull/{number}"), _PR_RAW_LIMIT),
-    ).fetchall()
+    try:
+        rows = db.execute(
+            f"SELECT c.id, {_ROW_COLS} FROM fts_chunks f "
+            "JOIN chunks c ON c.id = f.rowid WHERE fts_chunks MATCH ? LIMIT ?",
+            (_quote(f"{repo}/pull/{number}"), _PR_RAW_LIMIT),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return  # As in _match, keep the other search results.
     if len(rows) == _PR_RAW_LIMIT:
         return
     for match in rows:
