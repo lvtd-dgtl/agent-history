@@ -636,6 +636,7 @@ def hybrid_query(
     exclude_machine: Iterable[str] | None = None,
     window: timeaxis.Window | None = None,
     filters: Filters | None = None,
+    _pilot=None,
 ) -> list[tuple]:
     """Merge vector and full-text rankings with reciprocal rank fusion.
 
@@ -666,6 +667,8 @@ def hybrid_query(
             scored[key] = [None, 1.0 / (60 + rank)]
 
     merged = sorted(scored.items(), key=lambda item: -item[1][1])
+    if _pilot is not None:  # test-only, after all filters and before truncation
+        merged = _pilot(query_text, merged)
     return [(*key, distance, score) for key, (distance, score) in merged[:k]]
 
 

@@ -65,6 +65,7 @@ def search_rows(
     subagents: str = "include",
     min_chars: int = 0,
     per_session: int | None = None,
+    _pilot=None,
 ) -> list[dict]:
     """Run one search and return result dicts — shared by the CLI and viewer.
 
@@ -107,7 +108,8 @@ def search_rows(
     narrowing = {"cwd": cwd, "agent": agent, "machine": machine,
                  "exclude_machine": exclude_machine, "window": window,
                  "filters": filters}
-    fetch = _fetcher(db, query, mode, narrowing)
+    fetch = _fetcher(db, query, mode, narrowing,
+                     _pilot=_pilot if sort == "relevance" else None)
     reweigh = recency is not None and sort == "relevance"
     anchor = window.until if window.until is not None else time.time()
     # A recent hit must be fetched before the half-life can lift it.
@@ -140,7 +142,7 @@ def search_rows(
 _POOL_MAX = 4096
 
 
-def _fetcher(db, query: str, mode: str, narrowing: dict):
+def _fetcher(db, query: str, mode: str, narrowing: dict, *, _pilot=None):
     """A function returning the ``n`` best rows for this query and mode.
 
     The query is embedded once, here, so fetching deeper costs only the
@@ -160,6 +162,8 @@ def _fetcher(db, query: str, mode: str, narrowing: dict):
         print(f"note: embedding unavailable ({exc}); "
               "full-text results only", file=sys.stderr)
         return lambda n: [(*r, None, None) for r in store.text_query(db, query, n, **narrowing)]
+    if _pilot is not None:
+        narrowing = {**narrowing, "_pilot": _pilot}
     return lambda n: store.hybrid_query(db, vector, query, n, **narrowing)
 
 
