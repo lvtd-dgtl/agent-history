@@ -117,7 +117,8 @@ def test_path_collision_disables_both_adjustments_but_pr_is_qualified():
     for variant in "BC":
         assert bonuses(PATH, row(), row(cwd="/other"), reply(), variant=variant) == [0]*3
     key = "org/repo#4"
-    assert bonuses(key, row(key), row(key, cwd="/other"), reply()) == [.002, .002, .003]
+    other = row(key, cwd="/other", uid="separate-session")
+    assert bonuses(key, row(key), other, reply()) == [.002, .002, .003]
 
 
 def test_direct_and_role_once_and_only_in_prefix():
