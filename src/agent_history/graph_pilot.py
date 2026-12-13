@@ -24,16 +24,17 @@ _REFERENCE = re.compile(
     rf"""(?<![\w./~$@\\-])
     (?:
         (?:https?://)?github\.com/(?P<url>{_REPO})/pull/(?P<num>\d+)(?=/|\b)
-      | (?P<repo>{_REPO})(?:/pull/|\s*\#|[:\s]+{_PR}\s*\#?)(?P<number>\d+)
+      | (?P<repo>{_REPO})(?:/pull/|[:,\s]*\#|[:,\s]+{_PR}\s*\#?)(?P<number>\d+)
       | (?:{_PR}\s*\#?|\#)(?P<reverse>\d+)\s+(?:(?i:in|for|on|of|from)\s+)?\(?(?P<owner>{_REPO})
       | (?P<path>(?:\./)?(?:\.?[\w-][\w.-]*/)+[\w.-]+\.[\w-]+)
       | (?P<bare>(?:{_PR}\s*\#?|\#)\d+)
     )(?![\w\\-]|\.[\w.-])""", re.VERBOSE)
 _UNSAFE = re.compile(
     r"(?i)(?:^(?:home|users|root)/|(?:^|/)(?:\.?(?:env|ssh|aws|gnupg|netrc|npmrc|"
-    r"credentials?|secrets?|tokens?|passwords?|auth|id_rsa|id_ed25519|id_ecdsa)"
-    r"(?:[./_-]|$)|[^/]*[._-](?:credentials?|secrets?|tokens?|private[_-]?key)\.)"
-    r"|\.(?:pem|key|p12|pfx|jks|kdbx|env)$)")
+    r"credentials?|secrets?|tokens?|passwords?|id_rsa|id_ed25519|id_ecdsa)"
+    r"(?:[./_-]|$)|(?:auth|service[_-]?account)\.json$|"
+    r"[^/]*[._-](?:credentials?|secrets?|tokens?|private[_-]?key)\.)"
+    r"|\.(?:pem|key|p8|p12|pfx|jks|kdbx|env)$)")
 _MARKER = re.compile(r"(?i)[\[<]redacted\b")
 
 
@@ -77,16 +78,17 @@ def _link(pool, matches):
     prompt, (_, score) = pool[first]
     scope = _scope(prompt)
     start = timeaxis.instant(prompt[4])
-    if (not all(scope) or _subagent(prompt) or start == float("-inf")
+    if (not all(field and field.strip() for field in scope)
+            or _subagent(prompt) or start == float("-inf")
             or len(_refs(prompt[6])) != 1
             or (len(prompts) > 1 and pool[prompts[1]][1][1] == score)):
         return None
 
     # A tie, a new prompt or an ambiguous first reply blocks the link.
-    # Never jump over it to award a more convenient candidate.
+    # A directory change within this conversation cannot hide a new turn.
     later = []
     for i, (row, _) in enumerate(pool):
-        if i == first or _scope(row) != scope or row[5] not in ("user", "assistant"):
+        if i == first or _scope(row)[:3] != scope[:3] or row[5] not in ("user", "assistant"):
             continue
         when = timeaxis.instant(row[4])
         if when == float("-inf") or when == start:
@@ -99,7 +101,8 @@ def _link(pool, matches):
     if sum(when == nearest for when, _ in later) != 1:
         return None
     reply = pool[i][0]
-    if reply[5] == "assistant" and not _subagent(reply) and not _refs(reply[6] or ""):
+    if (reply[5] == "assistant" and _scope(reply) == scope
+            and not _subagent(reply) and not _refs(reply[6] or "")):
         return i
     return None
 

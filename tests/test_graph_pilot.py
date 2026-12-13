@@ -65,6 +65,7 @@ def bonuses(query, *rows, variant="C"):
 @pytest.mark.parametrize("key, mention", [
     (PATH, f"\x60{PATH}\x60:45"),
     ("src/a-b.c_d.py", "(src/a-b.c_d.py)."),
+    ("src/auth.py", "src/auth.py"),
     ("./src/a.py", "./src/a.py"),
     (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
     ("org/repo#77", "https://github.com/org/repo/pull/77"),
@@ -72,6 +73,7 @@ def bonuses(query, *rows, variant="C"):
     ("PR #77 in org/repo", "org/repo #77"),
     ("org/repo pull request 77", "PR 77 for org/repo"),
     ("org/repo/pull/77", "org/repo#77"),
+    ("org/repo: #77", "org/repo, PR #77"),
 ])
 def test_one_key_across_syntaxes(key, mention):
     assert bonuses(f"What changed in {key}?", row(mention), reply()) == [.002, .003]
@@ -84,7 +86,8 @@ def test_one_key_across_syntaxes(key, mention):
     "$HOME/src/a.py", "../src/a.py", "C:/Users/me/src/a.py",
     "config/.env.local", ".ssh/id_rsa.pub", "config/credentials.json",
     "config/KEY.PEM", "config/.aws/credentials.json", "secrets/config.json",
-    "config/service-account.key", "src/file.py [REDACTED:github_token]",
+    "config/service-account.key", "config/service_account.json", "config/auth.json",
+    "src/file.py [REDACTED:github_token]",
     "src/file.py <redacted>", "why did we decide this?",
 ])
 def test_ineligible_query_keeps_stock(key):
@@ -161,6 +164,7 @@ def test_canonical_uid_beats_raw_id_and_ten_minutes_is_inclusive():
 
 @pytest.mark.parametrize("other", [
     row("changed topic", minute=1), row("tied", minute=2),
+    row("changed directory", minute=1, cwd="/elsewhere"),
     reply("tied", minute=2), reply("at prompt", minute=0),
     reply("ambiguous", timestamp=None), reply("see org/repo#123"),
     reply("PR #12"), reply("different/file.py"), reply("[REDACTED:key]"),
