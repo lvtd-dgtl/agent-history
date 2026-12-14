@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from pathlib import Path
 
 import time
 
@@ -367,8 +368,18 @@ def emit(results: list[dict], *, full: bool, as_json: bool) -> int:
         return 0
 
     label = len({r["tenant"] for r in results if r.get("tenant")}) > 1
+    existence = {}
     for position, result in enumerate(results, 1):
-        _print_row(position, result, full, label_tenant=label)
+        origin = result.get("file") or ""
+        machine = result.get("machine")
+        missing = False
+        if origin and (not machine or machine == config.machine_id()):
+            path = origin[3:].split("#", 1)[0] if origin.startswith("db:") else origin
+            if Path(path).is_absolute():
+                if path not in existence:
+                    existence[path] = Path(path).exists()
+                missing = not existence[path]
+        _print_row(position, result, full, label_tenant=label, missing=missing)
     return 0
 
 
@@ -513,7 +524,7 @@ def sub_label(row: dict) -> str:
 
 
 def _print_row(position: int, result: dict, full: bool,
-               label_tenant: bool = False) -> None:
+               label_tenant: bool = False, missing: bool = False) -> None:
     if result.get("role") == facts.ROLE:
         ranking = "fact"
     elif result.get("recency") is not None and result["score"] is not None:
@@ -547,7 +558,7 @@ def _print_row(position: int, result: dict, full: bool,
         print(f"    fact: agent-history fact get {_quoted(result['fact']['subject'])} "
               "--history")
     else:
-        print(f"    file: {result['file']}")
+        print(f"    file: {result['file']}{'  [gone — index copy only]' if missing else ''}")
     if result.get("superseded_hint"):
         print(f"    \u26a0 {supersede.describe(result['superseded_hint'])}")
     text = result["text"]
