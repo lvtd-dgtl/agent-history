@@ -43,6 +43,9 @@ _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("onepassword_token", re.compile(r"\bops_[A-Za-z0-9+/=_-]{40,}"), 0),
     # Scribe agent keys.
     ("scribe_key", re.compile(r"\bscrb_agt_[A-Za-z0-9_-]{16,}"), 0),
+    # mcp-router client tokens (`mcpr_` + 43 base64url chars). They leaked
+    # bare from token files and process listings, with no NAME= in front.
+    ("mcp_router_token", re.compile(r"\bmcpr_[A-Za-z0-9_-]{32,}"), 0),
     ("jwt", re.compile(
         r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), 0),
     ("bearer", re.compile(
