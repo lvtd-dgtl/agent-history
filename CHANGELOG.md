@@ -11,6 +11,25 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-17
+
+### Added
+- **`agent-history t3-find`: search all history from a T3 Code terminal.**
+  It prompts for a query (again after each search; an empty line or Ctrl-D
+  exits) or takes one as arguments, and runs the hybrid search in-process
+  (local index, hub, or both, as `search` decides) beside a keyword match
+  over T3's thread titles and finished messages. Semantic hits are mapped to
+  T3 threads (a T3-adapter chunk's session is the thread; a Claude Code
+  session id is matched against what T3 recorded for its threads), both
+  lists are fused by reciprocal rank, one row per thread or session, and
+  printed as "T3 threads" (title, project, last activity, `t3 thread show`
+  line) and "Other history" (agent, machine, directory, time, `agent-history
+  show ... --around` line). `--json` prints the same result as data. T3's
+  store is opened read-only with a busy timeout, and read on a second thread
+  while the history search runs. Meant for a T3 action with the command
+  `agent-history t3-find` and a `script.<id>.run` keybinding (README,
+  "Search from T3 Code").
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

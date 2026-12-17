@@ -203,6 +203,7 @@ $ agent-history sessions                    # the 20 most recently active sessio
 $ agent-history sessions -n 50 --cwd myapp  # more, from one directory (--json too)
 $ agent-history show <session-or-origin>    # the conversation around a hit
 $ agent-history show s1 --around 2026-06-14T22:03  # centred on a timestamp
+$ agent-history t3-find                     # T3 threads + other history (see below)
 $ agent-history serve                       # web viewer at http://127.0.0.1:8127
 
 $ agent-history ship                        # send redacted records to the hub
@@ -292,6 +293,51 @@ suspect transcripts: 1 empty, 5 truncated (last line not JSON), 6 short (< 2.0 K
 It exits 1 when a source lags or a transcript is empty or truncated (short
 stubs alone do not fail it), so it can run from cron. `--json` prints the full
 report, including every suspect file.
+
+### Search from T3 Code
+
+`agent-history t3-find` is search shaped for a T3 Code terminal. It asks for a
+query (or takes one as arguments), runs the usual hybrid search over every
+agent, machine and claude.ai chat, and at the same time does a keyword match
+over T3's own threads: titles and finished messages in
+`~/.t3/userdata/statev2.sqlite`, opened read-only. Hits that belong to a T3
+thread (a Claude Code session T3 drove, or a thread the T3 adapter indexed)
+are listed as that thread. Both lists are merged by reciprocal rank, one row
+per thread or session, in two groups:
+
+```console
+$ agent-history t3-find
+search history> worktree root
+T3 threads (2)
+  1. Add Agent History to T3Code Search  [project-manager]  2026-12-17 16:00
+     ...Worktree root | Recorded as `~/worktrees` in AGENTS.md...
+     3ebbcaf9-77cc-4992-b921-77558999fd14
+     open: t3 thread show 3ebbcaf9-77cc-4992-b921-77558999fd14
+  ...
+Other history (10)
+  1. claude-code  @MSI  /home/lgtm/repos/atrium  2026-09-07 16:04
+     ...
+     open: agent-history show 23e480f7-... --around 2026-09-07T21:04:37.447Z
+search history>                             # an empty line or Ctrl-D exits
+```
+
+`--json` prints the same result as data (`t3_threads`, `other_history`), `-k`
+sets how many hits each search returns (default 20), and `--local` / `--hub`
+work as for `search`. When `t3` is not on `PATH`, the open line names the
+binary of the running T3 server. If the history search is unavailable (no
+index, hub unreachable), T3 threads are still listed, with one note.
+
+To open it from T3, add an action whose command is `agent-history t3-find`
+(at the environment level, so every project has it) and bind its run command:
+
+```jsonc
+// action
+{ "id": "search-history", "name": "Search history",
+  "command": "agent-history t3-find", "icon": "play" }
+
+// ~/.t3/userdata/keybindings.json
+{ "key": "mod+shift+h", "command": "script.search-history.run" }
+```
 
 ## What was true when: the time axis
 
