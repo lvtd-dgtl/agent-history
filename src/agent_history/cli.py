@@ -15,7 +15,7 @@ COMMANDS = {"index", "reindex", "reembed", "search", "sources", "doctor",
             "purge", "strict", "scrub", "relabel", "ship", "ship-jobs", "confirm-indexed",
             "boat-export",
             "serve-ssh", "mcp", "import", "notes", "sync", "notify", "fact", "eval",
-            "backup"}
+            "backup", "t3-find"}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -252,6 +252,18 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_where(find)
     find.add_argument("--full", action="store_true", help="print full chunk text")
     find.add_argument("--json", action="store_true", dest="as_json")
+
+    t3f = sub.add_parser(
+        "t3-find",
+        help="search all history from a T3 Code terminal: T3 threads first, "
+             "then other history (prompts when no query is given)")
+    t3f.add_argument("query", nargs="*",
+                     help="what to look for; omit it to be prompted, again "
+                          "after each search (an empty line exits)")
+    t3f.add_argument("-k", type=_positive, default=20,
+                     help="hits to ask each search for (default 20)")
+    _add_where(t3f)
+    t3f.add_argument("--json", action="store_true", dest="as_json")
 
     ctx = sub.add_parser(
         "show", help="print the conversation a search hit belongs to")
@@ -1096,6 +1108,10 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 where=args.where,
                 tenant=args.tenant,
             )
+        if args.command == "t3-find":
+            from . import t3find
+            return t3find.run(" ".join(args.query), k=args.k,
+                              as_json=args.as_json, where=args.where)
         if args.command == "show":
             return show.run(args.target, around=args.around,
                             limit=args.limit, as_json=args.as_json,
