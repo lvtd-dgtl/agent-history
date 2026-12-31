@@ -14,12 +14,18 @@ CHUNK_OVERLAP = 200
 # of these markers, at a single choke point covering every adapter.
 INJECTION_MARKERS = (
     "Possibly relevant excerpts from past agent sessions",  # local inject.py
-    "AUTO-RECALLED CONTEXT",                                # fleet injectors
+    "AUTO-RECALLED CONTEXT",                                # fleet injectors, leads.py
 )
 
 
+# `leads --json` and the history_leads tool: the header is the first field.
+_JSON_HEADER = re.compile(r'\{\s*"header":\s*"')
+
+
 def is_injection(text: str) -> bool:
-    return text.lstrip().startswith(INJECTION_MARKERS)
+    text = text.lstrip()
+    match = _JSON_HEADER.match(text)
+    return text[match.end() if match else 0:].startswith(INJECTION_MARKERS)
 
 # Long base64-ish runs are embedded payloads (images, archives, keys). Embedding
 # them wastes time and produces vectors that match nothing meaningful.
