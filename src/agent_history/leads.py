@@ -179,7 +179,11 @@ def snippet(text: str, before: str | None = "") -> str:
     window = redact.apply(text or "", _secret_spans(context + (text or "")), len(context))
     flat = _mask(_one_line(window))
     if before is None and _may_open_inside_a_secret(flat):
-        return WITHHELD
+        # A value ends with its line at the latest, so the next one is safe.
+        flat = _mask(_one_line(window.lstrip().partition("\n")[2]))
+        if not flat or _CLOSING_QUOTE.match(flat[:200]):
+            return WITHHELD
+        flat = "… " + flat
     return flat if len(flat) <= SNIPPET_CHARS else flat[:SNIPPET_CHARS - 1].rstrip() + "…"
 
 

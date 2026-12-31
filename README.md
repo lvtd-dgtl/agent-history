@@ -278,9 +278,10 @@ AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session
   are held for what the user said; those come first, then agents, each in
   relevance order.
 - The snippet is the only text from the hit: one line, at most 80 characters.
-  Anything that looks like a secret is masked, harmless ids included. It reads
-  `(snippet withheld)` when the hit may start inside one: a chunk from the
-  middle of a long message can begin right after its `password=`.
+  Anything that looks like a secret is masked, harmless ids included. A chunk
+  from the middle of a long message can begin right after its `password=`:
+  when its start is in doubt, the snippet is from its next line (`… `), or
+  reads `(snippet withheld)`.
 - Flags name another lead, session or fact, not its content. A newer statement
   that no lead's command opens is named by session and time.
 - `user` means the user's side of the chat. Pasted text is in there, and so is

@@ -581,6 +581,13 @@ def test_finding_1_a_start_that_could_be_a_secret_is_withheld(start):
     assert leads.snippet(text, None) == leads.WITHHELD
 
 
+def test_finding_1_the_next_line_is_shown_instead():
+    for start in (VALUE, "\n  " + VALUE, 'horse battery"', "entangled words of a sentence"):
+        text = start + "\n\nThe walrus plan is on." + " plain words" * 30
+        assert leads.snippet(text, None).startswith("… The walrus plan is on.")
+    assert leads.snippet(VALUE + "\nhorse battery\" ok" + " more" * 60, None) == leads.WITHHELD
+
+
 @pytest.mark.parametrize("start", ["We picked the blue logo", "Unfortunately it broke",
                                    "ok do that", "\"Here\" is the word"])
 def test_finding_1_ordinary_starts_are_still_shown(start):
@@ -689,7 +696,7 @@ def test_finding_3_embedding_errors_are_not_passed_on(fake_embed, capsys, monkey
 
 
 @pytest.fixture
-def sources(isolated_env, transcripts, monkeypatch):
+def sources(isolated_env, transcripts, fake_embed, monkeypatch):
     """Transcripts as three agents write them, taken in by the real adapters."""
     import sqlite3
     from test_adapter_codex import message, meta
@@ -861,7 +868,7 @@ def test_finding_7_facts_scoped_elsewhere_do_not_crowd_out_one_that_applies(
     db, _ = store.open_for_write()
     put(db, "unrelated")
     for n in range(3):
-        assert cli.main(["fact", "set", "deploy box ssh", f"port {n}", "22",
+        assert cli.main(["fact", "set", "deploy box", "ssh", f"port {n}",
                          "--scope", str(tmp_path / f"other{n}")]) == 0
     here = tmp_path / "here"
     assert cli.main(["fact", "set", "deploy box", "user", "deploy", "--scope", str(here)]) == 0
