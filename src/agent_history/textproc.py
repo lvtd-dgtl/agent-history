@@ -46,7 +46,7 @@ def is_leads_json(text: str) -> bool:
         data = json.loads(text)
     except ValueError:
         return False
-    return (set(data) == {"header", "facts", "leads"} and data["header"] == LEADS_HEADER
+    return (set(data) == {"header", "facts", "leads"}
             and isinstance(data["facts"], list) and isinstance(data["leads"], list))
 
 
