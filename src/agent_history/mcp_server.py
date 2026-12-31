@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config, embed, facts, redact, search, sessions, show, store, supersede
+from . import leads as leads_engine
 from . import notes as notes_store
 from . import timeaxis
 from .mcp_auth import Identity, RateLimiter, TokenStore, bearer
@@ -59,6 +60,7 @@ MAX_URL = 500
 MAX_PROJECT = 200
 
 TOOL_SCOPE = {"history_recall": "read", "history_show": "read",
+              "history_leads": "read",
               "history_record": "write", "history_note": "write",
               "history_fact": "write", "history_fact_get": "read"}
 NOTES_OPTIONS = ("exclude", "include", "only")
@@ -359,6 +361,31 @@ def recall(identity: Identity | None, query: str, *, k: int = DEFAULT_K,
         merged.append({**hit, "rank": rank})
     return {"query": query, "mode": mode, "notes": notes, "count": len(merged),
             "results": merged}
+
+
+def leads(identity: Identity | None, query: str, *, k: int = leads_engine.DEFAULT_K,
+          cwd: str | None = None, subagents: str = "exclude") -> dict:
+    """`agent-history leads` over the caller's tenant: pointers only."""
+    identity = _require(identity, "read")
+    query = (query or "").strip()
+    if not query:
+        raise ToolFailure("query is empty")
+    if len(query) > MAX_QUERY_CHARS:
+        raise ToolFailure(f"query is longer than {MAX_QUERY_CHARS} characters")
+    if subagents not in leads_engine.SUBAGENT_MODES:
+        raise ToolFailure("subagents must be one of "
+                          f"{', '.join(leads_engine.SUBAGENT_MODES)}")
+    with _tenant_index(identity.tenant):
+        try:
+            pool = leads_engine.local_pool(query, subagents=subagents)
+        except store.StoreError as exc:
+            raise ToolFailure(str(exc)) from None
+        except embed.EmbedError as exc:
+            raise ToolFailure(f"embedding unavailable ({exc})") from None
+        if identity.tenant:
+            # The commands are run elsewhere, against this hub's tenant.
+            pool = [{**hit, "tenant": identity.tenant} for hit in pool]
+        return leads_engine.build(query, pool, k=k, cwd=cwd or None, subagents=subagents)
 
 
 def show_session(identity: Identity | None, session: str, *,
