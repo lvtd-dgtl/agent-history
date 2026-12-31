@@ -867,9 +867,9 @@ def test_finding_7_facts_scoped_elsewhere_do_not_crowd_out_one_that_applies(
         words_only, capsys, tmp_path):
     db, _ = store.open_for_write()
     put(db, "unrelated")
-    for n in range(3):
-        assert cli.main(["fact", "set", "deploy box", "ssh", f"port {n}",
-                         "--scope", str(tmp_path / f"other{n}")]) == 0
+    for name in ("port", "host", "alias"):
+        assert cli.main(["fact", "set", "deploy box", f"ssh {name}", "x",
+                         "--scope", str(tmp_path / name)]) == 0
     here = tmp_path / "here"
     assert cli.main(["fact", "set", "deploy box", "user", "deploy", "--scope", str(here)]) == 0
     words_only()
