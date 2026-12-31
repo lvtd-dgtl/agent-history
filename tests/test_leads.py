@@ -614,7 +614,9 @@ def test_finding_2_mcp_tokens_and_secret_bearing_facts(words_only, capsys):
 @pytest.mark.parametrize("text", [
     "password: correct horse battery", "Password is correct horse battery", "pwd=horse7",
     "api_key = 'correct horse battery'", '{"password": "correct horse battery"}',
-    "password:\n  correct horse battery", "password: [REDACTED:secret] horse battery\""])
+    "password:\n  correct horse battery", "password: [REDACTED:secret] horse battery\"",
+    "password: '" + "correct " * 12 + "horse battery'",
+    "password: none, " + "see below " * 6 + "token: horse battery"])
 def test_finding_2_all_that_follows_a_label_is_masked(text):
     for got in (leads.snippet(text), leads.snippet("The " + text, None)):
         assert "[REDACTED:" in got and "horse" not in got and "battery" not in got

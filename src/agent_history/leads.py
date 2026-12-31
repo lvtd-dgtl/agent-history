@@ -94,10 +94,10 @@ def _one_line(text) -> str:
 _LABEL = r"(?:password|passwd|passphrase|pwd|secret|token|credentials?|api[ _-]?key)"
 _MORE_SECRETS = (
     re.compile(r"\bahmcp_[A-Za-z0-9_-]{8,}()"),                 # mcp_auth.new_token
-    # What follows a label, short or of several words, and also what is left
-    # of one that was partly redacted before it was stored.
+    # The rest of the line after a label: values can be short, or of many
+    # words, or partly redacted before they were stored.
     re.compile(r"(?i)" + _LABEL + r"(?:[\w.-]*[\"']?\s*[:=]|\s+(?:is|was)\b)\s*"
-               r"(?P<secret>[^\n]{1,80})"),
+               r"(?P<secret>[^\n]+)"),
 )
 _RUN = re.compile(r"\[REDACTED:[a-z_]+\]|[^\s\"'`,;()\[\]{}<>|]{8,}")
 _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-][\d:]+)?")
