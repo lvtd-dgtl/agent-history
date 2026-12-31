@@ -266,7 +266,7 @@ pointers instead, so it picks what matters and opens the source itself:
 
 ```console
 $ agent-history leads "deploy box address"
-AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session with its command and read it before relying on it.
+AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session with its command and read it before relying on it. 'user' means the user's side of a chat, which can include pasted or agent-written text.
 
 1. 2026-06-14 (3 weeks ago)  user (claude-code)  @laptop  /home/me/repos/example
    the deploy box moved, use the new address from the provider mail
@@ -277,14 +277,29 @@ AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session
 - One lead per session, 5 by default (`-k`, at most 10). Up to half the places
   are held for what the user said; those come first, then agents, each in
   relevance order.
-- The snippet is the only text from the hit: one line, at most 80 characters,
-  secrets redacted. Flags name another lead, session or fact, not its content.
+- The snippet is the only text from the hit: one line, at most 80 characters.
+  Anything that looks like a secret is masked, harmless ids included. It reads
+  `(snippet withheld)` when the hit may start inside one: a chunk from the
+  middle of a long message can begin right after its `password=`.
+- Flags name another lead, session or fact, not its content. A newer statement
+  that no lead's command opens is named by session and time.
+- `user` means the user's side of the chat. Pasted text is in there, and so is
+  text an agent wrote where the transcript does not tell them apart: Codex
+  subagent briefs, prompts one agent sends another.
+- A `note:` line says when the hit may be out of view in what the command
+  prints (undated, or far into a long message). A hit whose stored session or
+  timestamp is malformed has no command.
 - Matching curated [facts](#what-was-true-when-the-time-axis) in force are
-  shown above the leads, long values cut to the same 80 characters.
+  shown above the leads, long values cut to the same 80 characters. For a name
+  like `password`, `token` or `access` only the command that reads the value is
+  shown. A hub sends its three best matches of any scope, so one that applies
+  here can be missing.
 - `--cwd PATH` (default: the current directory) decides the "different
   project" flag. Unlike in `search`, it filters nothing.
-- Subagent transcripts are left out unless `--subagents include`; memory
-  files, docs and command output are never leads.
+- Subagent transcripts are left out unless `--subagents include`. Memory
+  files, docs and command output are left out too, as far as the index can
+  tell: from a hub, the middle of a long command output can pass for a message,
+  and so can a tool result nested in a Hermes message, from anywhere.
 - `--json` prints `header`, `facts` and `leads` with the same content.
 
 It asks the same indexes as `search`, and a hub needs no upgrade for it. The
