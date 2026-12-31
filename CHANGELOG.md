@@ -11,6 +11,14 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Added
+- **`agent-history leads "<query>"`** and the `history_leads` MCP tool: up to
+  5 (`-k`, max 10) pointers to past sessions instead of excerpts. Each has the
+  date and age, who spoke, machine, project, a redacted snippet of at most 80
+  characters, flags (possibly superseded, different project) and the `show`
+  command that opens it. Works against a local index and against a hub as it
+  is; no protocol change. The loop guard also recognises the `--json` form.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

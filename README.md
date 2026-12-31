@@ -193,6 +193,7 @@ $ agent-history search "query" --since 30d  # only the last 30 days
 $ agent-history search "query" --as-of 2026-09-01  # the past as it stood then
 $ agent-history search "query" --recency 30d       # lean toward recent chunks
 $ agent-history "query"                     # `search` is the default
+$ agent-history leads "query"               # where to look: pointers, no excerpts
 
 $ agent-history fact set lvtd-fleet-1 ssh linuxuser@100.103.244.8
 $ agent-history fact get lvtd-fleet-1 --history    # every value, current marked
@@ -257,6 +258,37 @@ outranks its own correction when relevance genuinely separates them.
 chronologically instead — useful for "what's the latest on X". Start
 with `doctor` if anything misbehaves — it reports whether Ollama is reachable,
 what was detected, how much is indexed, and flags misconfigured docs roots.
+
+### Leads: where to look, not what it says
+
+An excerpt handed to an agent tends to be taken as fact. `leads` gives it
+pointers instead, so it picks what matters and opens the source itself:
+
+```console
+$ agent-history leads "deploy box address"
+AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session with its command and read it before relying on it.
+
+1. 2026-06-14 (3 weeks ago)  user (claude-code)  @laptop  /home/me/repos/example
+   the deploy box moved, use the new address from the provider mail
+   flags: possibly superseded by lead 2 (2026-07-01); different project
+   agent-history show 5d2c… --around 2026-06-14T22:03:11.120Z
+```
+
+- One lead per session, 5 by default (`-k`, at most 10). Up to half the places
+  are held for what the user said; those come first, then agents, each in
+  relevance order.
+- The snippet is the only text from the hit: one line, at most 80 characters,
+  secrets redacted. Flags name another lead, session or fact, not its content.
+- Matching curated [facts](#what-was-true-when-the-time-axis) in force are
+  shown above the leads, long values cut to the same 80 characters.
+- `--cwd PATH` (default: the current directory) decides the "different
+  project" flag. Unlike in `search`, it filters nothing.
+- Subagent transcripts are left out unless `--subagents include`; memory
+  files, docs and command output are never leads.
+- `--json` prints `header`, `facts` and `leads` with the same content.
+
+It asks the same indexes as `search`, and a hub needs no upgrade for it. The
+command printed for a hub hit names the hub or tenant it must be read from.
 
 ### Coverage: what never made it into the index
 
@@ -957,6 +989,7 @@ the optional extra: `uv tool install 'agent-history[mcp]'`.
 | Tool | Scope | What it does |
 |---|---|---|
 | `history_recall` | read | `query`, `k` (default 8, max 20), optional `agent` / `surface`, `cwd`, `machine`, `mode` (`hybrid`/`text`/`vector`), `sort`. Ranked hits: timestamp, agent, machine, project, session, role, score, a 700-character excerpt. Same `search_rows` as the CLI. |
+| `history_leads` | read | `query`, `k` (default 5, max 10), optional `cwd`, `subagents`. [Pointers](#leads-where-to-look-not-what-it-says) to sessions worth opening, no excerpts. Same `build` as `leads`. |
 | `history_show` | read | `session` (from a hit), optional `around` (timestamp) and `limit` (default 20, max 50). The conversation, oldest first, 1500 characters per message. Same `rows_for` as `show`. |
 | `history_record` | write | `title`, `summary`, `decisions[]`, `findings[]`, `links[]`, `chat_url`, `project`. Saves a chat record and returns its id. |
 | `history_fact` | write | `subject`, `predicate`, `value` (or `retire: true`), optional `since`, `source`, `scope`. Records a [fact](#what-was-true-when-the-time-axis), redacted, into the tenant's facts inbox; stored on the hub's next indexing run. |
