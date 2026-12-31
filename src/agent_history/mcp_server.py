@@ -383,7 +383,8 @@ def leads(identity: Identity | None, query: str, *, k: int = leads_engine.DEFAUL
                 # The commands are run elsewhere, against this hub's tenant.
                 pool = [{**hit, "tenant": identity.tenant} for hit in pool]
             return leads_engine.build(query, pool, k=k, cwd=cwd or None,
-                                      subagents=subagents)
+                                      subagents=subagents,
+                                      show_limits=(DEFAULT_SHOW_LIMIT, MAX_SHOW_LIMIT))
         except (store.StoreError, embed.EmbedError, sqlite3.Error):
             # Fixed wording: these can carry paths, URLs or upstream text.
             raise ToolFailure(leads_engine.local_error()) from None

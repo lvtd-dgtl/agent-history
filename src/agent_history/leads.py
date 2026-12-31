@@ -9,9 +9,12 @@ Only what search already returns is used, so a hub needs nothing new: one
 relevance-ranked pool is fetched and the leads are chosen from it (``_choose``),
 one per session, user statements first.
 
-``snippet`` is the only way text of a hit reaches the output, and it shows
-nothing it cannot make safe. Flags name a lead, a session or a fact, never the
-values that were compared. Every other field is checked for its shape: a hit's
+The bar: leads show nothing a search would not show the same caller. Of a
+hit's text there is one ``snippet`` and no more; it has the standard redaction
+(redact.py) and masks a few explicit credential forms on top. That is not a
+promise that no secret passes: one that looks like a word cannot be told from
+one. Flags name a lead, a session or a fact, never the values that were
+compared. Every other field is checked for its shape or not printed: a hit's
 metadata is as much stored data as its text.
 
 What a hub's rows cannot say is said in the output rather than guessed: see
@@ -46,15 +49,7 @@ POOL_PER_SESSION = 3
 
 SPEAKERS = ("user", "assistant")
 
-# Starts with a marker every released indexer and shipper already skips
-# (textproc.INJECTION_MARKERS), so the loop guard holds on a hub that has not
-# been upgraded.
-HEADER = (
-    f"{textproc.LEADS_MARKER} "
-    "Open a session with its command and read it before relying on it. "
-    "'user' means the user's side of a chat, which can include pasted or "
-    "agent-written text."
-)
+HEADER = textproc.LEADS_HEADER
 
 # Harness text and command output that reached a transcript as a message: what
 # the adapters skip today (older chunks predate some of it), and `!` output.
@@ -68,15 +63,18 @@ _TOOL_TAG = re.compile(
 # Chunks indexed before subagent labels existed are known by their path only.
 _SUBAGENT_ORIGIN = re.compile(r"[\\/]subagents[\\/]")
 
-# How T3 Code opens a message one agent sends another; it lands as "user".
-_AGENT_BRIEF = re.compile(r"\[T3 Code: the agent in T3 thread "
-                          r"|Act as the [\w -]{1,40} sub-agent for this task\b")
-
+# The line T3 Code puts above a message one agent sends to another; it lands as
+# "user". Only the whole line counts: a person may well write about it.
+_AGENT_ENVELOPE = re.compile(
+    r'\[T3 Code: the agent in T3 thread "[\w:-]{1,200}"'
+    r'(?: on linked environment "[\w:-]{1,200}")? sent this message, not the user\.\]'
+    r'[ \t]*(?:\n|\Z)')
 
 WITHHELD = "(snippet withheld)"
 VALUE_WITHHELD = "(value withheld)"
-_NAME_WITHHELD = "(withheld)"
+UNKNOWN = "unknown"
 NO_COMMAND = "no command: its session, timestamp or tenant is not in the expected form"
+NOT_FOUND = "no command: its session does not show the hit"
 
 
 # ------------------------------------------------------------------ text
@@ -89,49 +87,34 @@ def _one_line(text) -> str:
     return " ".join("".join(kept).split())
 
 
-# Secrets the index-time patterns (redact.py) leave alone. Those must keep
-# prose searchable; a snippet can afford to lose a harmless word.
-_LABEL = r"(?:password|passwd|passphrase|pwd|secret|token|credentials?|api[ _-]?key)"
-_MORE_SECRETS = (
-    re.compile(r"\bahmcp_[A-Za-z0-9_-]{8,}()"),                 # mcp_auth.new_token
-    # The rest of the line after a label: values can be short, or of many
-    # words, or partly redacted before they were stored.
-    re.compile(r"(?i)" + _LABEL + r"(?:[\w.-]*[\"']?\s*[:=]|\s+(?:is|was)\b)\s*"
-               r"(?P<secret>[^\n]+)"),
+# Credential forms that say what they are, whatever the value looks like. The
+# index-time patterns (redact.py) want a value that looks like a secret too.
+# New token shapes belong there, where search and shipping gain as well.
+_VALUE = r"(?P<secret>\"[^\"\n]*\"?|'[^'\n]*'?|\S+)"
+_EXPLICIT = (
+    re.compile(r"\bahmcp_[A-Za-z0-9_-]{20,}"),  # mcp_auth.new_token
+    # --password X, --db-token=X
+    re.compile(r"(?i)(?<![\w-])--(?:[\w-]*-)?(?:password|passwd|passphrase|token|secret"
+               r"|api-?key)(?:=|[ \t]+)" + _VALUE),
+    # password: the rest of the line, since it can be of several words, or in
+    # YAML the line after "|"
+    re.compile(r"(?i)(?:password|passwd|passphrase|pwd)[\"']?\s*[:=]\s*"
+               r"(?:[|>][+-]?[ \t]*\n\s*)?(?P<secret>[^\n]+)"),
+    re.compile(r"(?i)\bpin[\"']?\s*[:=]\s*[\"']?(?P<secret>\d+)"),
+    # scheme://user:password@host, also with no user
+    re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'\"<>]*:(?P<secret>[^\s'\"<>/?#]+)@"),
+    re.compile(r"(?i)\bauthorization[\"']?\s*[:=]\s*[\"']?(?:basic|bearer)\s+"
+               r"(?P<secret>[^\s\"',]+)"),
 )
-_RUN = re.compile(r"\[REDACTED:[a-z_]+\]|[^\s\"'`,;()\[\]{}<>|]{8,}")
-_ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-][\d:]+)?")
-
-
-def _token_like(run: str) -> bool:
-    """Whether an unbroken run mixes characters the way a credential does and
-    words, paths, versions and addresses mostly do not."""
-    run = run.strip(".:!?*_#-=~")
-    if len(run) < 8 or _ISO_TIME.fullmatch(run):
-        return False
-    lower, upper = any(c.islower() for c in run), any(c.isupper() for c in run)
-    digit = any(c.isdigit() for c in run)
-    if digit and lower and upper:
-        return True
-    if digit and (lower or upper) and re.search(r"[!#$%^&*+~?]", run):
-        return True
-    pieces = re.split(r"[-_/.:@=\\]+", run)
-    mixed = [p for p in pieces if any(c.isdigit() for c in p) and any(c.isalpha() for c in p)]
-    if len(run) >= 16 and (len(mixed) > 1 or any(len(p) >= 12 for p in mixed)):
-        return True
-    return any(len(p) >= 12 and p.isdigit()
-               or len(p) >= 20 and p.lower() != p != p.upper() for p in pieces)
 
 
 def _secret_spans(text: str) -> list[redact.Span]:
     """Everything in ``text`` a snippet must not show, merged and sorted."""
     found = redact.spans(text)
-    for pattern in _MORE_SECRETS:
+    for pattern in _EXPLICIT:
         for match in pattern.finditer(text):
             group = "secret" if "secret" in pattern.groupindex else 0
             found.append((*match.span(group), "value"))
-    found += [(*match.span(), "value") for match in _RUN.finditer(text)
-              if not match.group().startswith("[") and _token_like(match.group())]
     out: list[redact.Span] = []
     for start, end, kind in sorted(found):
         if out and start < out[-1][1]:
@@ -150,21 +133,19 @@ _CLOSING_QUOTE = re.compile(r"""[^"']*[^\s"'(\[{=:]["'](?=[\s,;.:)\]}]|\Z)""")
 
 def _may_open_inside_a_secret(flat: str) -> bool:
     """Whether text that may continue an unseen message could begin with a
-    value whose label stayed behind. From the 8 characters at which a labelled
-    value is taken for a secret, anything but a capitalised word counts; so do
-    a shorter mix of letters and digits, which may be the end of one, and a
-    quotation that closes without having opened."""
-    if not flat:
-        return False
-    if flat.startswith("[REDACTED:"):
-        return True  # one word of it was recognised; the next may belong to it
+    value whose label stayed behind: with a label put back, the standard
+    redaction masks its first word (a plain capitalised one aside, since
+    sentences start with those); or it is a shorter mix of letters and
+    digits, which may be the end of a value; or a quotation closes that never
+    opened. A value that is an ordinary word shows no such sign."""
+    label = "password="
     first = flat.split(" ", 1)[0]
     word = first.strip(".,:;!?()*_#\"'`")
-    plain = word.isalpha() and word == word.capitalize()
-    mixed = (len(word) >= 4 and any(c.isdigit() for c in word)
-             and any(c.isalpha() for c in word))
-    return ((len(first) >= 8 and not plain) or mixed
-            or bool(_CLOSING_QUOTE.match(flat[:200])))
+    return bool(flat.startswith("[REDACTED:")  # the next word may belong to it
+                or word != word.capitalize() and redact.spans(label + word)
+                or len(word) >= 4 and any(c.isdigit() for c in word)
+                and any(c.isalpha() for c in word)
+                or _CLOSING_QUOTE.match(flat[:200]))
 
 
 def snippet(text: str, before: str | None = "") -> str:
@@ -179,50 +160,47 @@ def snippet(text: str, before: str | None = "") -> str:
     window = redact.apply(text or "", _secret_spans(context + (text or "")), len(context))
     flat = _mask(_one_line(window))
     if before is None and _may_open_inside_a_secret(flat):
-        # A value ends with its line at the latest, so the next one is safe.
-        flat = _mask(_one_line(window.lstrip().partition("\n")[2]))
-        if not flat or _CLOSING_QUOTE.match(flat[:200]):
-            return WITHHELD
-        flat = "… " + flat
+        return WITHHELD
     return flat if len(flat) <= SNIPPET_CHARS else flat[:SNIPPET_CHARS - 1].rstrip() + "…"
 
 
 # -------------------------------------------------------------- metadata
 
-PATH_CHARS = 200
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
-_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@%/+=-]{0,199}")
+PATH_CHARS = 120
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+# A POSIX, home, drive or UNC path; or where chats without a directory are
+# filed (claude.ai and its projects, a Hermes profile).
+_PROJECT = re.compile(r"(?:/|~(?:/|\Z)|[A-Za-z]:[\\/]|\\\\|claude\.ai(?:/|\Z)"
+                      r"|\.hermes[\w.-]*\Z).*")
 _TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?"
                         r"(?:Z|[+-]\d\d:?\d\d)?")
 
 
-def _known_secret(text: str) -> bool:
-    return bool(redact.spans(text) or _MORE_SECRETS[0].search(text))
-
-
 def _name(value) -> str:
     """An agent or machine name, if it is shaped like one."""
-    if not value:
-        return ""
-    ok = (isinstance(value, str) and _NAME.fullmatch(value) and not _known_secret(value)
-          and not (len(value) >= 20 and _token_like(value)))
-    return value if ok else _NAME_WITHHELD
+    ok = isinstance(value, str) and _NAME.fullmatch(value) and _mask(value) == value
+    return value if ok else UNKNOWN
 
 
-def _path(value) -> str:
-    """A project directory with any segment that looks like a secret masked."""
-    parts = re.split(r"([\\/])", redact.redact(_one_line(value))[0])
-    path = "".join(_mask(part) for part in parts)
+def _project(hit: dict) -> str:
+    """The hit's project directory, if it is shaped like one and is not the
+    hit's text under another name."""
+    value, text = hit.get("cwd"), _one_line(hit.get("text"))
+    if not (isinstance(value, str) and _one_line(value) == value and _PROJECT.fullmatch(value)):
+        return UNKNOWN
+    if (text and text in value) or any(
+            " " in part and len(part) >= textproc.MIN_CHARS and part in text
+            for part in re.split(r"[\\/]", value)):
+        return UNKNOWN
+    path = _mask(value)
     return path if len(path) <= PATH_CHARS else path[:PATH_CHARS - 1] + "…"
 
 
 def _session(hit: dict) -> str | None:
-    """The id that opens the hit's session, or None when it has no sound one."""
-    uid, raw = hit.get("session_uid"), hit.get("session_id")
-    if sessions.valid_uid(uid):
-        return uid
-    ok = isinstance(raw, str) and _SESSION.fullmatch(raw) and not _known_secret(raw)
-    return raw if ok else None
+    """The id that opens the hit's session: the uid every indexed chunk has,
+    or a source id that is a UUID itself. Any other id could be anything."""
+    return next((value for value in (hit.get("session_uid"), hit.get("session_id"))
+                 if sessions.valid_uid(value)), None)
 
 
 def _timestamp(hit: dict) -> str | None:
@@ -418,7 +396,7 @@ def _is_subagent(hit: dict) -> bool:
     message = ((hit.get("before") or "") + (hit.get("text") or "")).lstrip()
     return bool(hit.get("sidechain") or hit.get("agent_id")
                 or _SUBAGENT_ORIGIN.search(hit.get("file") or "")
-                or (hit.get("role") == "user" and _AGENT_BRIEF.match(message)))
+                or (hit.get("role") == "user" and _AGENT_ENVELOPE.match(message)))
 
 
 def _usable(hit: dict, subagents: str) -> bool:
@@ -428,9 +406,8 @@ def _usable(hit: dict, subagents: str) -> bool:
             and not text.startswith(_TOOL_OUTPUT)
             and not (_before(hit) is None and _opens_as_tool_output(text))
             and not textproc.is_injection(text)
-            # Leads output an older indexer took in: a chunk of it may no
-            # longer parse. Loose is fine here, nothing is lost but a lead.
-            and textproc.LEADS_MARKER not in text[:200]
+            # The start of leads JSON that an older indexer took in and cut.
+            and not textproc.opens_leads_json(text)
             and (subagents == "include" or not _is_subagent(hit)))
 
 
@@ -482,48 +459,58 @@ def _hub_flags(hit: dict) -> list[str] | None:
 
 
 SHOW_LIMIT = 40  # what `show` prints unless told otherwise
-_WIDER = (SHOW_LIMIT, 100, 200)
+HUB_LIMIT = 200  # what a note suggests for a hub hit that may be out of view
 
 
-def _opening(hit: dict) -> tuple[str | None, str | None]:
+def _limit_that_opens(hit: dict, session: str, when: str, first: int,
+                      cap: int | None) -> int | None:
+    """The first limit, from ``first`` up, at which `show` includes this local
+    hit; None when it never does. ``cap`` is tried before going past it."""
+    limits = [first, *(n for n in (SHOW_LIMIT, cap or 0, 100) if n > first)]
+    while True:
+        limit = limits.pop(0)
+        rows = show.rows_for(session, around=when or None, limit=limit)
+        if any((row["timestamp"] or "", row["text"]) == (when, hit["text"]) for row in rows):
+            return limit
+        if len(rows) < limit:  # that was the whole session
+            return None
+        limits = limits or [2 * limit]
+
+
+def _opening(hit: dict, first: int = SHOW_LIMIT,
+             cap: int | None = None) -> tuple[str | None, str | None]:
     """(command that opens the session at this hit, note on where it lands).
 
     `show` centres on the first chunk with the timestamp, so a hit far into a
     long message can fall outside, and without a timestamp it shows the end.
-    A local hit is looked up the way the command would, and the command
-    widened if need be. A hub is not asked again: the note says what may miss.
+    A local hit is looked up the way the command would, and the command gets
+    the limit that shows it. ``first`` and ``cap`` are the default and largest
+    limit of the caller's own reader (history_show has a cap). A hub is not
+    asked again: the note says what may miss, as far as its rows tell.
     """
     session, when, flags = _session(hit), _timestamp(hit), _hub_flags(hit)
     if session is None or when is None or flags is None:
         return None, NO_COMMAND
     command = ["agent-history", "show", session, *(["--around", when] if when else []), *flags]
     if hit.get("local"):
-        for limit in _WIDER:
-            rows = show.rows_for(session, around=when or None, limit=limit)
-            if any((row["timestamp"] or "", row["text"]) == (when, hit["text"]) for row in rows):
-                wider = ["--limit", str(limit)] if limit != SHOW_LIMIT else []
-                return shlex.join(command + wider), None
-    note = None
-    if not when:
-        note = ("undated: this shows the end of the session; if the hit is not in view, "
-                "add a larger --limit")
-    elif hit.get("local") or hit.get("crowded") or _within_long_message(hit):
-        note = f"long message: if the hit is not in view, add --limit {_WIDER[-1]}"
-    return shlex.join(command), note
-
-
-def _within_long_message(hit: dict) -> bool:
-    """Whether the hit may be some way into a message of several chunks."""
-    text = hit.get("text") or ""
-    return bool(_before(hit) or _before(hit) is None and (
-        len(text) >= textproc.MAX_CHUNK_CHARS or text[:1].islower()))
+        limit = _limit_that_opens(hit, session, when, first, cap)
+        if limit is None:
+            return None, NOT_FOUND
+        note = (f"history_show returns at most {cap} messages and would not include the "
+                "hit; the command does" if cap and limit > cap else None)
+        return shlex.join(command + (["--limit", str(limit)] if limit != first else [])), note
+    why = ("undated" if not when else "part of a long message"
+           if hit.get("crowded") or len(hit["text"]) >= textproc.MAX_CHUNK_CHARS else None)
+    return shlex.join(command), why and (
+        f"{why}: may not include the hit; add --limit {HUB_LIMIT}")
 
 
 # Words that make a fact's value a credential whatever it looks like.
 _SECRET_WORDS = frozenset(
     "password passwd passphrase passcode pass pwd token secret credential cred key "
     "apikey access auth authorization bearer cookie otp pin seed private login".split())
-_SECRET_PARTS = ("password", "passwd", "passphrase", "token", "secret", "credential", "apikey")
+_SECRET_PARTS = ("password", "passwd", "passphrase", "token", "secret", "credential",
+                 "apikey", "authkey", "accesskey", "privatekey")
 
 
 def _secret_bearing(label: str) -> bool:
@@ -533,19 +520,20 @@ def _secret_bearing(label: str) -> bool:
 
 
 def _fact_pointer(fact: dict) -> dict:
-    subject, predicate = fact["subject"], fact["predicate"]
-    secret = _secret_bearing(predicate) or _secret_bearing(subject)
+    names = fact["subject"], fact["predicate"]
+    subject, predicate = map(snippet, names)
+    secret = any(map(_secret_bearing, names))
     flags = _hub_flags(fact)
-    # The command repeats both names, so they must be fit to print as they are.
-    clean = flags is not None and all(
-        _mask(_one_line(name)) == name and len(name) <= facts.MAX_SUBJECT
-        for name in (subject, predicate))
+    # The command repeats both names, so it exists only if they are shown whole.
+    clean = (flags is not None and (subject, predicate) == names
+             and not any(name.startswith("-") for name in names))
     return {
-        "subject": snippet(subject),
-        "predicate": snippet(predicate),
-        "value": VALUE_WITHHELD if secret else snippet(fact["value"]),
+        "subject": subject,
+        "predicate": predicate,
+        # Its names are the value's label: "authkey: x" is a secret, "x" may not be.
+        "value": VALUE_WITHHELD if secret else snippet(fact["value"], " ".join(names) + ": "),
         "since": _date(fact.get("valid_from")),
-        "show": (shlex.join(["agent-history", "fact", "get", subject, predicate, *flags])
+        "show": (shlex.join(["agent-history", "fact", "get", *names, *flags])
                  if clean else None),
     }
 
@@ -578,8 +566,9 @@ def _superseded(leads: list[dict], opened: list[tuple], hits: list[dict],
             continue
         index = hint["by_rank"] - 1
         newer = everything[index]
-        flag = {"by": "session", "ref": _session(newer), "date": _date(newer.get("timestamp")),
-                "around": _timestamp(newer) or None}
+        session = _session(newer)
+        flag = {"by": "session", "ref": session, "date": _date(newer.get("timestamp")),
+                "around": (_timestamp(newer) or None) if session else None}
         if index < len(current):
             fact = _fact_pointer(current[index])
             flag.update(by="fact", ref=snippet(f"{fact['subject']} · {fact['predicate']}"),
@@ -592,30 +581,32 @@ def _superseded(leads: list[dict], opened: list[tuple], hits: list[dict],
 
 
 def build(query: str, pool: list[dict], *, k: int = DEFAULT_K, cwd: str | None = None,
-          subagents: str = "exclude", now: float | None = None) -> dict:
+          subagents: str = "exclude", now: float | None = None,
+          show_limits: tuple[int, int | None] = (SHOW_LIMIT, None)) -> dict:
     """The answer for one query, from relevance-ranked search results. The
-    same dict is what ``--json`` prints and the MCP tool returns."""
+    same dict is what ``--json`` prints and the MCP tool returns.
+    ``show_limits``: default and largest limit of what the caller reads with."""
     k = max(1, min(int(k), MAX_K))
     current = _facts_in_force(query, pool, cwd)
     hits = [hit for hit in _linked(pool) if _usable(hit, subagents)]
     chosen = _choose(hits, k)
-    opened = [_opening(hit) for hit in chosen]
+    opened = [_opening(hit, *show_limits) for hit in chosen]
     leads = []
     for hit, (command, note), newer in zip(chosen, opened,
                                            _superseded(chosen, opened, hits, current)):
-        project = hit.get("cwd") or ""
+        project = _project(hit)
         leads.append({
             "date": _date(hit.get("timestamp")),
             "age": age(hit.get("timestamp"), now),
             "speaker": _speaker(hit),
             "agent": _name(hit.get("agent")),
             "machine": _name(hit.get("machine")),
-            "project": _path(project),
+            "project": project,
             "snippet": snippet(hit.get("text") or "", _before(hit)),
             "flags": {
                 "superseded": newer,
-                "other_project": bool(project and cwd
-                                      and not inject._same_scope(project, cwd)),
+                "other_project": bool(cwd and project != UNKNOWN
+                                      and not inject._same_scope(hit["cwd"], cwd)),
             },
             "show": command,
             "note": note,
@@ -631,11 +622,11 @@ def render(answer: dict) -> str:
     for fact in answer["facts"]:
         lines += [f"fact in force: {fact['subject']} · {fact['predicate']}: "
                   f"{fact['value']}  (since {fact['since']})",
-                  f"   {fact['show'] or '(no command: its name cannot be printed safely)'}", ""]
+                  f"   {fact['show'] or '(no command: its name cannot be shown whole)'}", ""]
     for number, lead in enumerate(answer["leads"], 1):
         lines += [f"{number}. {lead['date']} ({lead['age']})  "
-                  f"{lead['speaker']} ({lead['agent'] or '?'})  "
-                  f"@{lead['machine'] or '?'}  {lead['project'] or '?'}",
+                  f"{lead['speaker']} ({lead['agent']})  "
+                  f"@{lead['machine']}  {lead['project']}",
                   f"   {lead['snippet']}"]
         flags = _flag_words(lead["flags"])
         if flags:
@@ -671,6 +662,10 @@ def run(query: str, *, k: int = DEFAULT_K, cwd: str | None = None,
     pool = _pool(query, subagents, cwd)
     if pool is None:
         return 1
-    answer = build(query, pool, k=k, cwd=cwd, subagents=subagents)
+    try:
+        answer = build(query, pool, k=k, cwd=cwd, subagents=subagents)
+    except (store.StoreError, sqlite3.Error):  # looking up where a command lands
+        print(f"error: {local_error()}", file=sys.stderr)
+        return 1
     print(json.dumps(answer, indent=2) if as_json else render(answer))
     return 0

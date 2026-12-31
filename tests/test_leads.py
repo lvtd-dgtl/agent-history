@@ -7,9 +7,12 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import re
 import shlex
+import sqlite3
 import subprocess
 import time
+import uuid
 
 import pytest
 
@@ -36,10 +39,14 @@ def ago(days):
     return when.strftime("%Y-%m-%dT%H:%M:%S.123Z")
 
 
+def uid(session):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, session))
+
+
 def hit(text, session="s1", **extra):
     """One search result, as search_rows and the hub's --json give it."""
     return {"agent": "claude-code", "file": f"/t/{session}.jsonl", "session_id": session,
-            "session_uid": None, "cwd": "/work/alpha", "timestamp": ago(3),
+            "session_uid": uid(session), "cwd": "/work/alpha", "timestamp": ago(3),
             "role": "user", "text": text, "machine": "pc", "agent_id": None,
             "agent_type": None, "sidechain": False, "distance": None, "score": 0.02,
             **extra}
@@ -266,8 +273,8 @@ def test_places_nobody_claims_go_to_the_other_speaker():
 
 
 def test_a_copy_of_a_session_elsewhere_is_the_same_session():
-    pool = [hit("one", "raw", session_uid="uid", tenant="kim", machine="pc"),
-            hit("two", "raw", session_uid="uid", tenant="globex", machine="laptop"),
+    pool = [hit("one", "raw", tenant="kim", machine="pc"),
+            hit("two", "raw", tenant="globex", machine="laptop"),
             hit("three", "raw", session_uid=None)]
     assert len(leads.build("q", pool)["leads"]) == 1
 
@@ -394,7 +401,7 @@ class _nothing:
 
 
 def test_a_hostile_session_id_gets_no_command():
-    answer = leads.build("q", [hit("x", "a; rm -rf ~")])
+    answer = leads.build("q", [hit("x", "a; rm -rf ~", session_uid=None)])
     assert answer["leads"][0]["show"] is None
     assert "rm -rf" not in json.dumps(answer) + leads.render(answer)
 
@@ -492,7 +499,7 @@ def test_superseded_names_a_lead_a_session_or_a_fact():
     assert answer["leads"][2]["flags"]["superseded"] is None
 
     flag = leads.build("q", [old, other, new], k=2)["leads"][0]["flags"]["superseded"]
-    assert flag == {"by": "session", "ref": "new", "date": leads._date(new["timestamp"]),
+    assert flag == {"by": "session", "ref": uid("new"), "date": leads._date(new["timestamp"]),
                     "around": new["timestamp"]}
 
     fact = facts.build("deploy box", "login", "ssh deploy@10.0.0.7", since=ago(1))
@@ -551,45 +558,52 @@ def test_an_undated_hit_says_so():
     assert "--around" not in lead["show"]
 
 
-# --- review findings: one test each, with the reviewer's inputs --------------------------
+# --- review findings, with the reviewers' inputs -----------------------------------------
 
+@pytest.mark.parametrize("label, value", [
+    ("password=", VALUE), ("password=", "peach"), ("password: |\n  ", "peach")])
 def test_finding_1_a_secret_at_the_start_of_a_continuation_chunk(
-        transcripts, words_only, capsys):
-    """The label ends chunk 1; chunk 2 starts at the value and wins the search."""
-    text = ("Setup notes. " + "filler " * 200)[:1291] + "password=" + VALUE + " then "
+        label, value, transcripts, words_only, capsys):
+    """The label ends chunk 1; chunk 2 starts at the value and wins the search.
+    Nothing about "peach" gives it away but the text before the chunk."""
+    text = ("Setup notes. " + "filler " * 200)[:1300 - len(label)] + label + value + " then "
     text += "padding " * 30 + "walrus " * 40
     second = textproc.chunk_text(text)[1]
-    assert text.index(VALUE) == 1300 and second.startswith(VALUE)
+    assert second.startswith(value)
     transcripts("proj", "s", [msg("user", text)])
     assert not config.redact_enabled() and index.run() == 0
     words_only()
     capsys.readouterr()
     for name, out in outputs("walrus", capsys).items():
-        assert "[REDACTED:" in out and VALUE not in out, name
-
-    # A hub does not say what came before, so nothing of it is shown.
-    answer = leads.build("walrus", [hit(second, hub=True, before=None)])
-    assert answer["leads"][0]["snippet"] == leads.WITHHELD
-    assert VALUE not in leads.render(answer)
+        assert "[REDACTED:" in out and value not in out, name
 
 
 @pytest.mark.parametrize("start", [
-    VALUE + " and so on", VALUE[-6:] + " and so on", "correcthorse then more",
+    VALUE + " and so on", VALUE[-6:] + " and so on", GH + " and so on",
     'horse battery" is the vault one', "p@ss!word1 for the vault"])
-def test_finding_1_a_start_that_could_be_a_secret_is_withheld(start):
+def test_finding_1_a_start_that_shows_it_may_be_a_secret_is_withheld(start):
+    """A hub does not say what came before."""
     text = start + " plain words" * 30
-    assert leads.snippet(text, None) == leads.WITHHELD
+    (lead,) = leads.build("q", [hit(text, hub=True, before=None)])["leads"]
+    assert lead["snippet"] == leads.WITHHELD
 
 
-def test_finding_1_the_next_line_is_shown_instead():
-    for start in (VALUE, "\n  " + VALUE, 'horse battery"', "entangled words of a sentence"):
-        text = start + "\n\nThe walrus plan is on." + " plain words" * 30
-        assert leads.snippet(text, None).startswith("… The walrus plan is on.")
-    assert leads.snippet(VALUE + "\nhorse battery\" ok" + " more" * 60, None) == leads.WITHHELD
+def test_finding_1_yaml_block_on_a_hub():
+    text = "password: |\n  peach\n  walrus" + " plain words" * 30
+    (lead,) = leads.build("q", [hit(text, hub=True, before=None)])["leads"]
+    assert "peach" not in lead["snippet"]
+
+
+@pytest.mark.parametrize("value", ["peach", "Pineapple", "short pass phrase"])
+def test_documents_a_limit_an_ordinary_word_whose_label_a_hub_did_not_send(value):
+    """Nothing tells it from prose, and search shows the same text."""
+    text = value + " then" + " plain words" * 30
+    (lead,) = leads.build("q", [hit(text, hub=True, before=None)])["leads"]
+    assert lead["snippet"].startswith(value)
 
 
 @pytest.mark.parametrize("start", ["We picked the blue logo", "Unfortunately it broke",
-                                   "ok do that", "\"Here\" is the word"])
+                                   "ok do that", "something, then", "\"Here\" is the word"])
 def test_finding_1_ordinary_starts_are_still_shown(start):
     assert leads.snippet(start + " plain words" * 30, None).startswith(start)
 
@@ -611,13 +625,62 @@ def test_finding_2_mcp_tokens_and_secret_bearing_facts(words_only, capsys):
         assert "vault walrus: [REDACTED:value] is for" in out, name
 
 
+@pytest.mark.parametrize("predicate", ["authkey", "accesskey", "privatekey", "auth-key"])
+def test_a_fact_value_is_read_together_with_its_names(predicate, words_only, capsys):
+    db, _ = store.open_for_write()
+    put(db, "unrelated")
+    assert cli.main(["fact", "set", "walrus", predicate, "peach1234"]) == 0
+    words_only()
+    capsys.readouterr()
+    for name, out in outputs("walrus", capsys).items():
+        assert predicate in out and "peach1234" not in out, name
+
+
+def test_the_names_of_a_fact_label_its_value_for_the_standard_redaction(monkeypatch):
+    """Also without the list of names whose value is withheld whole."""
+    monkeypatch.setattr(leads, "_secret_bearing", lambda label: False)
+    fact = facts.build("walrus", "authkey", "peach1234")
+    (shown,) = leads.build("walrus", [facts.as_hit(fact)])["facts"]
+    assert shown["value"] == "[REDACTED:assignment]"
+
+
+@pytest.mark.parametrize("text, kept", [
+    ("walrus --password peach now", "walrus --password [REDACTED:value] now"),
+    ("walrus --password 'peach pie' now", "walrus --password [REDACTED:value] now"),
+    ("walrus --db-token=peach now", "walrus --db-token=[REDACTED:value] now"),
+    ("walrus PIN: 123456 now", "walrus PIN: [REDACTED:value] now"),
+    ("walrus use redis://:peach@localhost", "walrus use redis://:[REDACTED:value]@localhost"),
+    ("walrus Authorization: Basic dXNlcjpwZWFjaA==",
+     "walrus Authorization: Basic [REDACTED:value]"),
+    ("walrus Authorization: Bearer peach now", "walrus Authorization: Bearer [REDACTED:value] now"),
+])
+def test_explicit_credential_syntax_is_masked_whatever_the_value(text, kept, words_only, capsys):
+    assert leads.snippet(text) == kept
+    db, _ = store.open_for_write()
+    put(db, text)
+    assert cli.main(["fact", "set", "walrus", "connection", text]) == 0
+    words_only()
+    capsys.readouterr()
+    for name, out in outputs("walrus", capsys).items():
+        assert out.count("[REDACTED:value]") == 2, name
+        assert "peach" not in out and "123456" not in out and "dXNl" not in out, name
+
+
 @pytest.mark.parametrize("text", [
-    "password: correct horse battery", "Password is correct horse battery", "pwd=horse7",
-    "api_key = 'correct horse battery'", '{"password": "correct horse battery"}',
+    "Use Python3.12 on Ubuntu22.04", "We discussed tokenization: the tokenizer is slow",
+    "the token is a short word here", "tokens: three were spent", "run it with -p 8080",
+    "see https://example.com:8080/a@b", "a spinning wheel: 12", "commit 3f2a9bc1d4e5f6",
+    "Dec7Report-v2.docx is the file", "deploy with --token-file ./x"])
+def test_ordinary_text_is_not_masked(text):
+    assert leads.snippet(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "password: correct horse battery", "pwd=horse7", '{"password": "correct horse battery"}',
     "password:\n  correct horse battery", "password: [REDACTED:secret] horse battery\"",
     "password: '" + "correct " * 12 + "horse battery'",
     "password: none, " + "see below " * 6 + "token: horse battery"])
-def test_finding_2_all_that_follows_a_label_is_masked(text):
+def test_finding_2_all_that_follows_a_password_label_is_masked(text):
     for got in (leads.snippet(text), leads.snippet("The " + text, None)):
         assert "[REDACTED:" in got and "horse" not in got and "battery" not in got
 
@@ -631,35 +694,90 @@ def test_finding_2_a_secret_bearing_name_withholds_the_whole_value(label):
         assert shown["value"] == leads.VALUE_WITHHELD
 
 
+# --- review findings: every field that is not hit text -----------------------------------
+
 def test_finding_3_a_credential_in_a_project_path_is_masked(words_only, capsys):
     db, _ = store.open_for_write()
     put(db, "walrus notes", cwd=f"/work/{GH}/{MCP_TOKEN}/app")
+    put(db, "walrus notes, more", session="s2", cwd="/work/redis://:peach@localhost/app")
     words_only()
     for name, out in outputs("walrus", capsys).items():
-        assert GH not in out and "ahmcp_" not in out, name
-        assert "/work/[REDACTED:" in out and "/app" in out, name
+        assert GH not in out and "ahmcp_" not in out and "peach" not in out, name
+        assert out.count("/work/") == 2 and "/app" in out, name
 
 
-def test_finding_3_malformed_metadata_gives_no_command():
-    bad = "2026-01-01T00:00:00Z\n" + "stored text " * 12
-    answer = leads.build("q", [
-        hit("one", "a", timestamp=bad), hit("two", "b\nc"), hit("three", GH),
-        hit("four", "d", tenant="../kim"), hit("five", "e", agent="x\ny", machine=GH)], k=10)
-    out = leads.render(answer)
-    assert [lead["show"] is None for lead in answer["leads"]] == [True] * 4 + [False]
-    assert out.count("(no command: ") == 4 and out.count("\n   agent-history show ") == 1
-    for text in (out, json.dumps(answer)):
-        assert "stored text" not in text and GH not in text and "../kim" not in text
-    assert (answer["leads"][0]["date"], answer["leads"][0]["age"]) == ("unknown", "unknown")
+PASSAGE = "walrus the board decided the new brand should ship in January. "
 
 
-def test_finding_3_a_flag_does_not_expose_a_raw_session_id():
+@pytest.mark.parametrize("project, shown", [
+    (PASSAGE * 3, "unknown"), ("/" + PASSAGE * 3, "unknown"), ("/x\n" + PASSAGE, "unknown"),
+    ("/" + PASSAGE[:40], "unknown"), ("just some words", "unknown"), ("", "unknown"),
+    (None, "unknown"), ("/work/" + "a" * 200, "/work/" + "a" * 113 + "…"),
+    ("/home/me/My Files/app", "/home/me/My Files/app"), ("~/app", "~/app"),
+    ("C:\\Users\\Mia\\repos", "C:\\Users\\Mia\\repos"), ("claude.ai", "claude.ai"),
+    ("claude.ai/Brand work", "claude.ai/Brand work"), (".hermes-ops", ".hermes-ops")])
+def test_a_project_is_a_path_or_a_surface_and_never_the_hit(project, shown):
+    answer = leads.build("walrus", [hit(PASSAGE * 3, cwd=project)], cwd="/elsewhere")
+    (lead,) = answer["leads"]
+    assert lead["project"] == shown and len(shown) <= 120
+    assert leads.render(answer).count("the board decided") == 1
+    assert lead["flags"]["other_project"] is (shown != "unknown")
+
+
+@pytest.mark.parametrize("machine, shown", [
+    ("password is plum", "unknown"), (GH, "unknown"), ("x\ny", "unknown"), ("a" * 41, "unknown"),
+    ("", "unknown"), (None, "unknown"), (7, "unknown"), ("fleet-linuxuser", "fleet-linuxuser")])
+def test_a_machine_and_an_agent_are_short_names(machine, shown):
+    answer = leads.build("q", [hit("walrus", machine=machine, agent=machine)])
+    assert (answer["leads"][0]["machine"], answer["leads"][0]["agent"]) == (shown, shown)
+    assert f"({shown})  @{shown}  " in leads.render(answer)
+
+
+@pytest.mark.parametrize("raw, uid_, opens", [
+    ("password=peach", None, False), ("peach", None, False), ("peach", "peach", False),
+    (GH, "", False), ("b\nc", None, False), (uid("a"), None, True), ("peach", uid("a"), True)])
+def test_a_session_is_a_uuid_or_there_is_no_command_and_no_reference(raw, uid_, opens):
     old = hit("we ssh deploy@10.0.0.5 for this", "old", timestamp=ago(30))
-    new = hit("now ssh deploy@10.0.0.9 instead", GH, timestamp=ago(2), role="assistant")
-    answer = leads.build("q", [old, new], k=1)
-    assert answer["leads"][0]["flags"]["superseded"]["ref"] is None
-    assert GH not in json.dumps(answer)
-    assert "superseded by a newer statement" in leads.render(answer)
+    new = hit("now ssh deploy@10.0.0.9 instead", raw, session_uid=uid_, timestamp=ago(2),
+              role="assistant")
+    flag = leads.build("q", [old, new], k=1)["leads"][0]["flags"]["superseded"]
+    assert (flag["by"], flag["ref"]) == ("session", uid("a") if opens else None)
+    assert bool(flag["around"]) is opens
+    answer = leads.build("q", [old, new])
+    assert bool(answer["leads"][1]["show"]) is opens
+    for out in (json.dumps(answer), leads.render(answer), json.dumps(flag)):
+        assert "peach" not in out and GH not in out
+    if not opens:
+        assert "superseded by a newer statement" in leads.render(
+            leads.build("q", [old, new], k=1))
+
+
+@pytest.mark.parametrize("tenant", ["../kim", "Kim", "kim\n", "password is plum", 7, "k" * 60])
+def test_a_tenant_that_is_no_tenant_name_gives_no_command(tenant):
+    answer = leads.build("q", [hit("walrus", tenant=tenant)])
+    assert answer["leads"][0]["show"] is None
+    assert str(tenant).strip() not in json.dumps({**answer, "header": ""}).replace(uid("s1"), "")
+
+
+def test_finding_3_a_malformed_timestamp_gives_no_command():
+    bad = "2026-01-01T00:00:00Z\n" + "stored text " * 12
+    answer = leads.build("q", [hit("one", timestamp=bad)])
+    (lead,) = answer["leads"]
+    assert (lead["show"], lead["date"], lead["age"]) == (None, "unknown", "unknown")
+    assert "(no command: " in leads.render(answer)
+    assert "stored text" not in json.dumps(answer) + leads.render(answer)
+
+
+@pytest.mark.parametrize("subject, command", [
+    ("walrus " + "very long name " * 9 + "ends here", False), ("walrus password=peach", False),
+    ("--walrus", False), ("walrus box", True)])
+def test_a_fact_command_repeats_only_names_that_are_shown_whole(subject, command):
+    answer = leads.build("walrus " + subject, [
+        facts.as_hit(facts.build(subject, "address", "x"))])
+    (fact,) = answer["facts"]
+    assert bool(fact["show"]) is command and len(fact["subject"]) <= 80
+    out = json.dumps(answer) + leads.render(answer)
+    assert "ends here" not in out and "peach" not in out
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -706,6 +824,41 @@ def test_finding_3_embedding_errors_are_not_passed_on(fake_embed, capsys, monkey
     assert VALUE not in str(failure.value) and len(str(failure.value)) < 200
 
 
+@pytest.mark.parametrize("error", [
+    store.StoreError(f"cannot open http://me:{VALUE}@x"),
+    sqlite3.OperationalError(f"near {VALUE}: syntax error")])
+def test_an_error_while_a_command_is_checked_is_one_fixed_line(
+        error, words_only, capsys, monkeypatch):
+    from agent_history import mcp_server
+    db, _ = store.open_for_write()
+    put(db, "walrus notes")
+    words_only()
+
+    def broken(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(leads.show, "rows_for", broken)
+    assert cli.main(["leads", "walrus"]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and VALUE not in cap.err
+    assert cap.err.strip().splitlines()[-1] == f"error: {leads.local_error()}"
+    with pytest.raises(mcp_server.ToolFailure, match="could not be searched") as failure:
+        mcp_server.leads(mcp_auth.Identity("t", frozenset({"read"}), None, "m"), "walrus")
+    assert VALUE not in str(failure.value)
+
+
+@pytest.mark.parametrize("options", [["-k", "x1"], ["--subagents", "x1"]])
+def test_a_refused_argument_is_answered_before_anything_is_read(options, ssh, capsys):
+    ssh.answer = Done(json.dumps([hit("stored walrus")]))
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["leads", *options, "walrus"])
+    cap = capsys.readouterr()
+    assert stop.value.code == 2 and ssh == []
+    assert cap.out == "" and "x1" in cap.err and "stored" not in cap.err
+
+
+# --- review findings: who is speaking ------------------------------------------------------
+
 @pytest.fixture
 def sources(isolated_env, transcripts, fake_embed, monkeypatch):
     """Transcripts as three agents write them, taken in by the real adapters."""
@@ -713,8 +866,10 @@ def sources(isolated_env, transcripts, fake_embed, monkeypatch):
     from test_adapter_codex import message, meta
     from test_adapter_hermes import make_profile
 
-    long = "<bash-stdout>" + "walrus listing line\n" * 160 + "</bash-stdout>"
-    assert len(textproc.chunk_text(long)) == 3
+    long = "<bash-stdout>" + "listing line\n" * 250 + "</bash-stdout>"
+    long = long[:1600] + " narwhal " + long[1600:]
+    parts = textproc.chunk_text(long)
+    assert ["narwhal" in part for part in parts] == [False, True, False]
     transcripts("proj", "claude", [msg("user", long, session="claude")])
 
     day = isolated_env / "codex/2026/08/09"
@@ -737,22 +892,34 @@ def sources(isolated_env, transcripts, fake_embed, monkeypatch):
     assert index.run() == 0
 
 
-def test_finding_4_tool_output_from_adapter_to_search(sources, words_only, capsys):
-    """No chunk of a long command output is a lead, the middle one included.
-    Two cases keep their place, because the adapters store them exactly like
-    ordinary messages; the header owns up to it. When an adapter starts to
-    label them, this test is where it shows."""
+def test_finding_4_the_middle_of_a_tool_output_is_not_a_lead(sources, words_only, capsys):
+    """Only that chunk matches, so nothing else in the results gives it away."""
     words_only()
-    rows = search.search_rows("walrus", k=40, per_session=9, roles=["user", "assistant"])
-    assert sum("listing line" in row["text"] for row in rows) == 3, "search does return it"
+    rows = search.search_rows("narwhal", k=40, per_session=9, roles=["user", "assistant"])
+    assert len(rows) == 1 and "stdout" not in rows[0]["text"], "search does return it"
     capsys.readouterr()
-    for name, out in outputs("walrus", capsys).items():
-        assert "listing line" not in out, name
-        assert "can include pasted or agent-written text" in out, name
-    got = {lead["snippet"]: lead["speaker"]
-           for lead in leads.build("walrus", leads.local_pool("walrus"))["leads"]}
-    assert got == {"walrus brief written by the parent agent": "user",
-                   "walrus rows returned by a tool": "agent"}
+    for name, out in outputs("narwhal", capsys).items():
+        assert "listing" not in out, name
+    assert leads.build("narwhal", leads.local_pool("narwhal"))["leads"] == []
+
+
+def speakers(query):
+    return {lead["snippet"]: lead["speaker"]
+            for lead in leads.build(query, leads.local_pool(query))["leads"]}
+
+
+@pytest.mark.xfail(strict=True, reason="known gap: the Codex adapter drops "
+                                       "session_meta.source.subagent")
+def test_known_gap_a_codex_subagent_brief_is_not_the_user(sources, words_only):
+    words_only()
+    assert speakers("walrus").get("walrus brief written by the parent agent") != "user"
+
+
+@pytest.mark.xfail(strict=True, reason="known gap: the Hermes adapter reads a nested "
+                                       "tool_result as prose")
+def test_known_gap_a_nested_hermes_tool_result_is_not_a_lead(sources, words_only):
+    words_only()
+    assert "walrus rows returned by a tool" not in speakers("walrus")
 
 
 def test_finding_4_tool_output_in_hub_results():
@@ -764,23 +931,52 @@ def test_finding_4_tool_output_in_hub_results():
     assert leads.build("walrus", rows)["leads"] == []
     assert leads.build("walrus", rows[1:])["leads"] == []
     assert leads.build("walrus", rows[2:])["leads"] == []
-    # Known limit on hub 0.21.1: a middle chunk on its own shows no sign.
-    assert len(leads.build("walrus", rows[1:2])["leads"]) == 1
 
 
-def test_finding_4_a_brief_from_another_t3_thread_is_not_the_user():
-    brief = hit('[T3 Code: the agent in T3 thread "x" sent this]\nwalrus')
+@pytest.mark.xfail(strict=True, reason="known gap: hub 0.21.1 does not say which message "
+                                       "a chunk is from")
+def test_known_gap_a_lone_middle_chunk_of_tool_output_from_a_hub():
+    middle = textproc.chunk_text("<bash-stdout>" + "walrus listing line\n" * 160)[1]
+    assert leads.build("walrus", [hit(middle, hub=True, before=None)])["leads"] == []
+
+
+@pytest.mark.parametrize("thread", [
+    '"' + uid("t") + '"', '"mcp:launch:0cf0"',
+    '"' + uid("t") + '" on linked environment "' + uid("e") + '"'])
+def test_a_message_under_the_t3_envelope_is_from_an_agent(thread):
+    brief = hit(f"[T3 Code: the agent in T3 thread {thread} sent this message, not the user.]"
+                "\n\nwalrus")
     assert leads.build("q", [brief])["leads"] == []
     (lead,) = leads.build("q", [brief], subagents="include")["leads"]
     assert lead["speaker"] == "agent"
-    assert len(leads.build("q", [hit("what does [T3 Code: the agent in T3 thread mean")])
-               ["leads"]) == 1
 
 
-def shown(lead, capsys):
+@pytest.mark.parametrize("text", [
+    "Act as the review sub-agent for this task. Please read the diff.",
+    '[T3 Code: the agent in T3 thread "x" is what I keep seeing, what is it?',
+    '[T3 Code: the agent in T3 thread "x" sent this message, not the user.] means what?',
+    'What is [T3 Code: the agent in T3 thread "x" sent this message, not the user.]'])
+def test_a_prompt_that_resembles_a_brief_is_still_the_user(text):
+    for mode in leads.SUBAGENT_MODES:
+        (lead,) = leads.build("q", [hit(text)], subagents=mode)["leads"]
+        assert lead["speaker"] == "user"
+
+
+# --- review findings: the command opens the hit, or the lead says so ----------------------
+
+def shown(lead, capsys, *more):
     argv = shlex.split(lead["show"])
-    assert cli.main(argv[1:]) == 0
+    assert cli.main([*argv[1:], *more]) == 0
     return capsys.readouterr().out
+
+
+def found_by_following(lead, needle, capsys):
+    """Whether a reader gets to the hit: with the command, or with the limit
+    its note says to add."""
+    if needle in shown(lead, capsys):
+        return True
+    limit = re.search(r"may not include the hit; add --limit (\d+)$", lead["note"] or "")
+    return bool(limit) and needle in shown(lead, capsys, "--limit", limit[1])
 
 
 def test_finding_5_a_hub_command_centres_on_the_hit(hub, words_only, capsys):
@@ -800,49 +996,96 @@ def test_finding_5_a_hub_command_centres_on_the_hit(hub, words_only, capsys):
     assert "the walrus decision" in out and "message 099" not in out
 
 
-def fifty(db):
-    """One message of 50 chunks: one timestamp, the match in chunk 46."""
+def long_message(chunks, match):
+    """A message of so many chunks, all with its one timestamp."""
+    def fill(db):
+        for n in range(1, chunks + 1):
+            put(db, (f"Part {n:03} " + ("walrus " if n == match else "") + "x y z " * 300)[:1500],
+                session="big", ts="2026-03-01T10:00:00.000Z")
+    return fill
+
+
+def undated(db):
     for n in range(1, 51):
-        put(db, (f"Part {n:02} " + ("walrus " if n == 46 else "") + "x y z " * 300)[:1500],
-            session="big", ts="2026-03-01T10:00:00.000Z")
+        put(db, f"Part {n:03} " + ("walrus" if n == 1 else "other"), session="big")
+    db.execute("UPDATE chunks SET timestamp = ''")
+    db.commit()
 
 
-def test_finding_5_fifty_chunks_with_one_timestamp_on_a_hub(hub, words_only, capsys):
-    hub(fifty)
+def test_finding_5_the_middle_of_a_long_message_on_a_hub(hub, words_only, capsys):
+    hub(long_message(50, 46))
     words_only()
     assert cli.main(["leads", "--json", "walrus"]) == 0
     (lead,) = json.loads(capsys.readouterr().out)["leads"]
-    assert "--limit 200" in lead["note"]
-    assert "Part 46" not in shown(lead, capsys), "what the note warns of"
-    lead["show"] += " --limit 200"
-    assert "Part 46" in shown(lead, capsys)
+    assert found_by_following(lead, "Part 046", capsys)
 
 
-def test_finding_5_fifty_chunks_with_one_timestamp_here(words_only, capsys):
-    db, _ = store.open_for_write()
-    fifty(db)
+def test_finding_5_an_undated_match_on_a_hub(hub, words_only, capsys):
+    hub(undated)
     words_only()
-    (lead,) = leads.build("walrus", leads.local_pool("walrus"))["leads"]
-    assert lead["note"] is None and "--limit 100" in lead["show"]
-    assert "Part 46" in shown(lead, capsys)
+    assert cli.main(["leads", "--json", "walrus"]) == 0
+    (lead,) = json.loads(capsys.readouterr().out)["leads"]
+    assert found_by_following(lead, "Part 001", capsys)
 
 
-def test_finding_5_an_undated_match_is_noted(hub, words_only, capsys):
+def test_a_hub_hit_that_shows_no_sign_of_a_long_message_has_no_note(hub, words_only, capsys):
+    text = ("lowercase walrus message " + "plain words " * 50)[:520]
+    hub(lambda db: put(db, text))
+    words_only()
+    assert cli.main(["leads", "--json", "walrus"]) == 0
+    (lead,) = json.loads(capsys.readouterr().out)["leads"]
+    assert lead["note"] is None and "lowercase walrus" in shown(lead, capsys)
+
+
+@pytest.mark.xfail(strict=True, reason="known gap: hub 0.21.1 does not say that a short chunk "
+                                       "ends a very long message")
+def test_known_gap_the_end_of_a_very_long_message_on_a_hub(hub, words_only, capsys):
     def fill(db):
-        for n in range(1, 51):
-            put(db, f"part {n:02} " + ("walrus" if n == 1 else "other"), session="big")
-        db.execute("UPDATE chunks SET timestamp = ''")
-        db.commit()
+        long_message(45, 0)(db)
+        put(db, "Final section " + "plain words " * 20 + "walrus", session="big",
+            ts="2026-03-01T10:00:00.000Z")
 
     hub(fill)
     words_only()
-    assert cli.main(["leads", "walrus"]) == 0
-    out = capsys.readouterr().out
-    assert "note: undated: this shows the end of the session" in out
-    (lead,) = leads.build("walrus", leads._pool("walrus", "exclude"))["leads"]
-    assert "part 01" not in shown(lead, capsys)
-    lead["show"] += " --limit 200"
-    assert "part 01" in shown(lead, capsys)
+    assert cli.main(["leads", "--json", "walrus"]) == 0
+    (lead,) = json.loads(capsys.readouterr().out)["leads"]
+    assert found_by_following(lead, "Final section", capsys)
+
+
+@pytest.mark.parametrize("fill, needle", [
+    (long_message(50, 5), "Part 005"), (long_message(50, 46), "Part 046"),
+    (long_message(130, 120), "Part 120"), (long_message(230, 222), "Part 222"),
+    (undated, "Part 001")])
+def test_finding_5_a_local_command_always_opens_its_hit(fill, needle, words_only, capsys):
+    """For the command line, and for history_show with its lower cap."""
+    from agent_history import mcp_server
+    db, _ = store.open_for_write()
+    fill(db)
+    words_only()
+    (lead,) = leads.build("walrus", leads.local_pool("walrus"))["leads"]
+    assert lead["note"] is None and needle in shown(lead, capsys)
+
+    reader = mcp_auth.Identity("t", frozenset({"read"}), None, "m")
+    (lead,) = mcp_server.leads(reader, "walrus")["leads"]
+    assert needle in shown(lead, capsys)
+    args = shlex.split(lead["show"])[3:]
+    options = dict(zip(args[::2], args[1::2]))
+    got = mcp_server.show_session(
+        reader, shlex.split(lead["show"])[2], around=options.get("--around"),
+        limit=int(options.get("--limit", mcp_server.DEFAULT_SHOW_LIMIT)))
+    assert (needle in json.dumps(got)) is (lead["note"] is None)
+    if lead["note"]:
+        assert "history_show returns at most 50 messages" in lead["note"]
+
+
+def test_a_hit_its_session_does_not_show_has_no_command(words_only):
+    db, _ = store.open_for_write()
+    put(db, "walrus notes")
+    words_only()
+    (row,) = leads.local_pool("walrus")
+    answer = leads.build("walrus", [{**row, "text": "walrus notes since rewritten"}])
+    assert answer["leads"][0]["show"] is None
+    assert "(no command: its session does not show the hit)" in leads.render(answer)
 
 
 def test_finding_5_a_flag_names_a_lead_only_when_it_opens_the_correction():
@@ -853,8 +1096,8 @@ def test_finding_5_a_flag_names_a_lead_only_when_it_opens_the_correction():
     answer = leads.build("q", [first, early, fixed])
     assert len(answer["leads"]) == 2
     assert answer["leads"][0]["flags"]["superseded"] == {
-        "by": "session", "ref": "two", "date": "2026-01-20", "around": "2026-01-20T09:00:00Z"}
-    assert ("possibly superseded by session two at 2026-01-20T09:00:00Z"
+        "by": "session", "ref": uid("two"), "date": "2026-01-20", "around": "2026-01-20T09:00:00Z"}
+    assert (f"possibly superseded by session {uid('two')} at 2026-01-20T09:00:00Z"
             in leads.render(answer))
 
 
@@ -865,6 +1108,8 @@ def test_finding_6_genuine_json_is_still_indexed(transcripts, fake_embed):
         json.dumps({"header": leads.HEADER, "question": "why does this start like that?"}),
         json.dumps({**answer, "question": "which of these should I open?"}),
         json.dumps({**answer, "header": "AUTO-RECALLED CONTEXT, my own notes on it"}),
+        json.dumps({**answer, "header": leads.HEADER + " Which should I open?",
+                    "facts": [], "leads": ["a real question"]}),
         json.dumps(answer) + "\nwhich of these should I open?",
     ]
     skipped = [json.dumps(answer), json.dumps(answer, indent=2),
@@ -872,6 +1117,13 @@ def test_finding_6_genuine_json_is_still_indexed(transcripts, fake_embed):
     transcripts("proj", "s", [msg("user", text) for text in skipped + kept])
     pending, _produced, _mut = _pending(set())
     assert [p[1] for p in pending] == kept
+
+
+def test_a_question_about_the_header_can_be_a_lead():
+    text = f"What does {leads.HEADER} mean?"
+    assert len(leads.build("q", [hit(text)])["leads"]) == 1
+    cut = json.dumps(leads.build("q", [hit("walrus " * 20)]))[:400]
+    assert leads.build("q", [hit(cut)])["leads"] == [], "JSON an older indexer took in and cut"
 
 
 def test_finding_7_facts_scoped_elsewhere_do_not_crowd_out_one_that_applies(

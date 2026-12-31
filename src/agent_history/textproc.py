@@ -19,8 +19,16 @@ INJECTION_MARKERS = (
 )
 
 
-# How the header of `agent-history leads` begins (leads.py).
-LEADS_MARKER = "AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts."
+# The first line of `agent-history leads` and the first field of its JSON. It
+# starts with a marker every released indexer and shipper already skips, so
+# the loop guard holds for the text form on a hub that has not been upgraded.
+LEADS_HEADER = (
+    "AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. "
+    "Open a session with its command and read it before relying on it. "
+    "'user' means the user's side of a chat, which can include pasted or "
+    "agent-written text."
+)
+_LEADS_JSON = re.compile(r'\s*\{\s*"header":\s*"' + re.escape(LEADS_HEADER) + '"')
 
 
 def is_injection(text: str) -> bool:
@@ -30,17 +38,21 @@ def is_injection(text: str) -> bool:
 def is_leads_json(text: str) -> bool:
     """Whether ``text`` is the output of `leads --json` or the history_leads
     tool, and nothing else. What this matches never reaches the index, so a
-    message that only quotes the header, or adds a word to the output, is not
-    a match."""
-    if LEADS_MARKER not in text[:200] or not text.lstrip().startswith("{"):
+    message that only quotes the header, or adds a word to it or to the
+    output, is not a match."""
+    if not opens_leads_json(text):
         return False
     try:
         data = json.loads(text)
     except ValueError:
         return False
-    return (isinstance(data, dict) and set(data) == {"header", "facts", "leads"}
-            and isinstance(data["header"], str) and data["header"].startswith(LEADS_MARKER)
+    return (set(data) == {"header", "facts", "leads"} and data["header"] == LEADS_HEADER
             and isinstance(data["facts"], list) and isinstance(data["leads"], list))
+
+
+def opens_leads_json(text: str) -> bool:
+    return bool(_LEADS_JSON.match(text))
+
 
 # Long base64-ish runs are embedded payloads (images, archives, keys). Embedding
 # them wastes time and produces vectors that match nothing meaningful.
