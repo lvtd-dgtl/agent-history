@@ -123,8 +123,8 @@ def build_server(gate: Gate) -> MCPServer:
             "(ref) and time (around) that may replace it; "
             "flags.other_project is set when cwd is "
             "given and the lead is from elsewhere. cwd: your project "
-            "directory (flags only, does not narrow). subagents: exclude "
-            "(default) or include."),
+            "directory (decides which facts apply and that flag, does not "
+            "narrow the leads). subagents: exclude (default) or include."),
         annotations=ToolAnnotations(title="Leads into history", read_only_hint=True,
                                     open_world_hint=False),
         structured_output=False,

@@ -275,8 +275,9 @@ def _build_parser() -> argparse.ArgumentParser:
                      help=f"leads to return (default {leads.DEFAULT_K}, "
                           f"max {leads.MAX_K})")
     lds.add_argument("--cwd", metavar="PATH",
-                     help="the project you are in: leads from another one are "
-                          "flagged, not dropped (default: the current directory)")
+                     help="the project you are in: its facts apply, and leads from "
+                          "another one are flagged, not dropped (default: the "
+                          "current directory)")
     lds.add_argument("--subagents", choices=leads.SUBAGENT_MODES, default="exclude",
                      help="subagent transcripts: exclude (default) or include")
     lds.add_argument("--json", action="store_true", dest="as_json")

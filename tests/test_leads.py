@@ -645,11 +645,15 @@ def test_the_names_of_a_fact_label_its_value_for_the_standard_redaction(monkeypa
 
 
 @pytest.mark.parametrize("text, kept", [
-    ("walrus --password peach now", "walrus --password [REDACTED:value] now"),
-    ("walrus --password 'peach pie' now", "walrus --password [REDACTED:value] now"),
-    ("walrus --db-token=peach now", "walrus --db-token=[REDACTED:value] now"),
+    ("walrus --password peach now", "walrus --password [REDACTED:value]"),
+    ("walrus --password 'peach pie' now", "walrus --password [REDACTED:value]"),
+    ("walrus --password short\\ peach", "walrus --password [REDACTED:value]"),
+    ('walrus --token "fruit\\" peach"', "walrus --token [REDACTED:value]"),
+    ("walrus --db-token=peach now", "walrus --db-token=[REDACTED:value]"),
     ("walrus PIN: 123456 now", "walrus PIN: [REDACTED:value] now"),
-    ("walrus use redis://:peach@localhost", "walrus use redis://:[REDACTED:value]@localhost"),
+    ("walrus use redis://:peach@localhost", "walrus use redis://[REDACTED:value]@localhost"),
+    ("walrus use redis://:pea'ch@host now", "walrus use redis://[REDACTED:value]@host now"),
+    ("walrus use redis://me:p@/?#peach@host", "walrus use redis://[REDACTED:value]@host"),
     ("walrus Authorization: Basic dXNlcjpwZWFjaA==",
      "walrus Authorization: Basic [REDACTED:value]"),
     ("walrus Authorization: Bearer peach now", "walrus Authorization: Bearer [REDACTED:value] now"),
@@ -669,7 +673,7 @@ def test_explicit_credential_syntax_is_masked_whatever_the_value(text, kept, wor
 @pytest.mark.parametrize("text", [
     "Use Python3.12 on Ubuntu22.04", "We discussed tokenization: the tokenizer is slow",
     "the token is a short word here", "tokens: three were spent", "run it with -p 8080",
-    "see https://example.com:8080/a@b", "a spinning wheel: 12", "commit 3f2a9bc1d4e5f6",
+    "see https://example.com:8080/a", "https://medium.com/@me/post", "ssh://git@github.com/x", "a spinning wheel: 12", "commit 3f2a9bc1d4e5f6",
     "Dec7Report-v2.docx is the file", "deploy with --token-file ./x"])
 def test_ordinary_text_is_not_masked(text):
     assert leads.snippet(text) == text
@@ -771,7 +775,7 @@ def test_finding_3_a_malformed_timestamp_gives_no_command():
 @pytest.mark.parametrize("subject, command", [
     ("walrus " + "very long name " * 9 + "ends here", False), ("walrus password=peach", False),
     ("--walrus", False), ("walrus box", True)])
-def test_a_fact_command_repeats_only_names_that_are_shown_whole(subject, command):
+def test_a_fact_command_repeats_only_names_that_are_shown(subject, command):
     answer = leads.build("walrus " + subject, [
         facts.as_hit(facts.build(subject, "address", "x"))])
     (fact,) = answer["facts"]
@@ -855,6 +859,47 @@ def test_a_refused_argument_is_answered_before_anything_is_read(options, ssh, ca
     cap = capsys.readouterr()
     assert stop.value.code == 2 and ssh == []
     assert cap.out == "" and "x1" in cap.err and "stored" not in cap.err
+
+
+def test_a_long_or_broken_fact_name_is_withheld():
+    passage = "the board approved the revised shipping dates and booked a s"
+    assert len(passage) == 60
+    fact = facts.as_hit(facts.build("walrus", "address", "x"))
+    for name, shown in ((passage, "(name withheld)"), ("a" * 41, "(name withheld)"),
+                        ("first\nsecond", "(name withheld)"), ("a" * 40, "a" * 40),
+                        ("where it is; roughly?", "where it is; roughly?")):
+        row = {**fact, "fact": {**fact["fact"], "predicate": name}}
+        answer = leads.build("walrus", [row])
+        (got,) = answer["facts"]
+        assert got["predicate"] == shown and bool(got["show"]) is (shown == name)
+        assert "the board" not in json.dumps(answer) + leads.render(answer)
+
+
+@pytest.mark.parametrize("field", ["machine", "tenant", "agent", "session_id", "session_uid",
+                                   "cwd", "timestamp", "text", "role"])
+def test_a_hub_row_with_the_wrong_type_is_skipped(field, ssh, fake_embed, capsys):
+    good = hit("walrus from a sound row", "good")
+    fact = facts.as_hit(facts.build("walrus", "address", "x"))
+    fact["fact"]["scope"] = ["x"]
+    rows = [{**hit("walrus from an odd row"), field: odd} for odd in (["x"], {"a": 1}, 7)]
+    ssh.answer = Done(json.dumps([*rows, fact, good]))
+    assert cli.main(["leads", "--json", "walrus"]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert [lead["snippet"] for lead in answer["leads"]] == [good["text"]]
+    assert answer["facts"] == []
+    db, _ = store.open_for_write()  # and when merged with leads from here
+    put(db, "walrus from this machine")
+    assert cli.main(["leads", "--json", "walrus"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["leads"]) == 2
+
+
+@pytest.mark.parametrize("when, real", [
+    ("2026-13-45T99:99:99Z", False), ("2026-02-30T10:00:00Z", False),
+    ("2026-01-01T10:00:00+99:99", False), ("2026-01-01T10:00:00.123456789Z", True),
+    ("2026-01-01T10:00:00.5", True), ("2026-01-01 10:00", True)])
+def test_a_timestamp_that_is_no_real_time_gives_no_command(when, real):
+    (lead,) = leads.build("q", [hit("walrus", timestamp=when)])["leads"]
+    assert bool(lead["show"]) is real and (when in (lead["show"] or "").replace("'", "")) is real
 
 
 # --- review findings: who is speaking ------------------------------------------------------
@@ -975,7 +1020,7 @@ def found_by_following(lead, needle, capsys):
     its note says to add."""
     if needle in shown(lead, capsys):
         return True
-    limit = re.search(r"may not include the hit; add --limit (\d+)$", lead["note"] or "")
+    limit = re.search(r"may not include the hit; try --limit (\d+) or higher$", lead["note"] or "")
     return bool(limit) and needle in shown(lead, capsys, "--limit", limit[1])
 
 

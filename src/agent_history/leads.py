@@ -9,8 +9,9 @@ Only what search already returns is used, so a hub needs nothing new: one
 relevance-ranked pool is fetched and the leads are chosen from it (``_choose``),
 one per session, user statements first.
 
-The bar: leads show nothing a search would not show the same caller. Of a
-hit's text there is one ``snippet`` and no more; it has the standard redaction
+The bar: leads read only the index and facts the same caller can search, and
+show no text of a hit that a search by that caller could not. Of a hit's text
+there is one ``snippet`` and no more; it has the standard redaction
 (redact.py) and masks a few explicit credential forms on top. That is not a
 promise that no secret passes: one that looks like a word cannot be told from
 one. Flags name a lead, a session or a fact, never the values that were
@@ -72,6 +73,7 @@ _AGENT_ENVELOPE = re.compile(
 
 WITHHELD = "(snippet withheld)"
 VALUE_WITHHELD = "(value withheld)"
+NAME_WITHHELD = "(name withheld)"
 UNKNOWN = "unknown"
 NO_COMMAND = "no command: its session, timestamp or tenant is not in the expected form"
 NOT_FOUND = "no command: its session does not show the hit"
@@ -90,19 +92,18 @@ def _one_line(text) -> str:
 # Credential forms that say what they are, whatever the value looks like. The
 # index-time patterns (redact.py) want a value that looks like a secret too.
 # New token shapes belong there, where search and shipping gain as well.
-_VALUE = r"(?P<secret>\"[^\"\n]*\"?|'[^'\n]*'?|\S+)"
 _EXPLICIT = (
     re.compile(r"\bahmcp_[A-Za-z0-9_-]{20,}"),  # mcp_auth.new_token
-    # --password X, --db-token=X
+    # --password X, --db-token=X: the rest of the line, however X is quoted
     re.compile(r"(?i)(?<![\w-])--(?:[\w-]*-)?(?:password|passwd|passphrase|token|secret"
-               r"|api-?key)(?:=|[ \t]+)" + _VALUE),
+               r"|api-?key)(?:=|[ \t]+)(?P<secret>[^\n]+)"),
     # password: the rest of the line, since it can be of several words, or in
     # YAML the line after "|"
     re.compile(r"(?i)(?:password|passwd|passphrase|pwd)[\"']?\s*[:=]\s*"
                r"(?:[|>][+-]?[ \t]*\n\s*)?(?P<secret>[^\n]+)"),
     re.compile(r"(?i)\bpin[\"']?\s*[:=]\s*[\"']?(?P<secret>\d+)"),
-    # scheme://user:password@host, also with no user
-    re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'\"<>]*:(?P<secret>[^\s'\"<>/?#]+)@"),
+    # scheme://user:password@host, also with no user: all up to the last @
+    re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://(?P<secret>\S*:\S*)@"),
     re.compile(r"(?i)\bauthorization[\"']?\s*[:=]\s*[\"']?(?:basic|bearer)\s+"
                r"(?P<secret>[^\s\"',]+)"),
 )
@@ -172,8 +173,8 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 # filed (claude.ai and its projects, a Hermes profile).
 _PROJECT = re.compile(r"(?:/|~(?:/|\Z)|[A-Za-z]:[\\/]|\\\\|claude\.ai(?:/|\Z)"
                       r"|\.hermes[\w.-]*\Z).*")
-_TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?"
-                        r"(?:Z|[+-]\d\d:?\d\d)?")
+_TIMESTAMP = re.compile(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?)(?:\.\d{1,9})?"
+                        r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?")
 
 
 def _name(value) -> str:
@@ -204,10 +205,15 @@ def _session(hit: dict) -> str | None:
 
 
 def _timestamp(hit: dict) -> str | None:
-    """The stored timestamp: "" when there is none, None when malformed."""
+    """The stored timestamp: "" when there is none, None when it is malformed
+    or no real date and time."""
     value = hit.get("timestamp") or ""
-    return value if value == "" or (isinstance(value, str)
-                                    and _TIMESTAMP.fullmatch(value)) else None
+    shaped = isinstance(value, str) and _TIMESTAMP.fullmatch(value)
+    try:
+        return value if value == "" or (
+            shaped and datetime.datetime.fromisoformat(shaped[1])) else None
+    except ValueError:
+        return None
 
 
 def _day(timestamp: str | None) -> datetime.date | None:
@@ -296,11 +302,22 @@ def _with_records(hits: list[dict]) -> list[dict]:
                                  hit["role"], hit["text"]), {})} for hit in hits]
 
 
+def _well_typed(row: dict) -> bool:
+    """Whether a hub row holds text, or nothing, where text belongs."""
+    fact = row.get("fact")
+    return (isinstance(row.get("text"), str)
+            and all(isinstance(row.get(name), str | None) for name in (
+                "machine", "tenant", "agent", "session_id", "session_uid", "cwd",
+                "timestamp", "file", "role"))
+            and (not isinstance(fact, dict) or isinstance(fact.get("scope"), str | None)))
+
+
 def _hub_pool(query: str, *, subagents: str, exclude_machine=None) -> list[dict]:
     """Candidates from the hub, each marked ``hub``. Whole chunks are asked
     for: a preview could cut a secret short of being recognised. Its facts
-    (at most three, of any scope) come in the same answer. RemoteError covers
-    an answer that is not in the shape of search results."""
+    (at most three, of any scope) come in the same answer. A row with anything
+    but text in a text field is skipped; RemoteError covers an answer that is
+    not in the shape of search results at all."""
     try:
         rows = search._hub_results(
             query, agent=None, sort="relevance", mode="hybrid", cwd=None, machine=None,
@@ -309,7 +326,7 @@ def _hub_pool(query: str, *, subagents: str, exclude_machine=None) -> list[dict]
         return [{**row, **{name: str(row.get(name) or "") for name in
                            ("file", "session_id", "cwd", "timestamp", "role", "text")},
                  "hub": True, "local": False, "before": None, "tool": False}
-                for row in rows]
+                for row in rows if _well_typed(row)]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise remote.RemoteError("malformed answer") from exc
 
@@ -459,7 +476,7 @@ def _hub_flags(hit: dict) -> list[str] | None:
 
 
 SHOW_LIMIT = 40  # what `show` prints unless told otherwise
-HUB_LIMIT = 200  # what a note suggests for a hub hit that may be out of view
+HUB_LIMIT = 200  # what a note says to try for a hub hit that may be out of view
 
 
 def _limit_that_opens(hit: dict, session: str, when: str, first: int,
@@ -502,7 +519,7 @@ def _opening(hit: dict, first: int = SHOW_LIMIT,
     why = ("undated" if not when else "part of a long message"
            if hit.get("crowded") or len(hit["text"]) >= textproc.MAX_CHUNK_CHARS else None)
     return shlex.join(command), why and (
-        f"{why}: may not include the hit; add --limit {HUB_LIMIT}")
+        f"{why}: may not include the hit; try --limit {HUB_LIMIT} or higher")
 
 
 # Words that make a fact's value a credential whatever it looks like.
@@ -519,12 +536,21 @@ def _secret_bearing(label: str) -> bool:
                or any(part in word for part in _SECRET_PARTS) for word in words)
 
 
+FACT_NAME_CHARS = 40
+
+
+def _fact_name(name: str) -> str:
+    """A fact's subject or predicate as stored, if it is short, on one line and
+    holds nothing to mask."""
+    return name if len(name) <= FACT_NAME_CHARS and snippet(name) == name else NAME_WITHHELD
+
+
 def _fact_pointer(fact: dict) -> dict:
     names = fact["subject"], fact["predicate"]
-    subject, predicate = map(snippet, names)
+    subject, predicate = map(_fact_name, names)
     secret = any(map(_secret_bearing, names))
     flags = _hub_flags(fact)
-    # The command repeats both names, so it exists only if they are shown whole.
+    # The command repeats both names, so it exists only if they are shown.
     clean = (flags is not None and (subject, predicate) == names
              and not any(name.startswith("-") for name in names))
     return {
@@ -622,7 +648,7 @@ def render(answer: dict) -> str:
     for fact in answer["facts"]:
         lines += [f"fact in force: {fact['subject']} · {fact['predicate']}: "
                   f"{fact['value']}  (since {fact['since']})",
-                  f"   {fact['show'] or '(no command: its name cannot be shown whole)'}", ""]
+                  f"   {fact['show'] or '(no command: its name is withheld or no name)'}", ""]
     for number, lead in enumerate(answer["leads"], 1):
         lines += [f"{number}. {lead['date']} ({lead['age']})  "
                   f"{lead['speaker']} ({lead['agent']})  "
@@ -654,8 +680,8 @@ def _flag_words(flags: dict) -> list[str]:
 
 def run(query: str, *, k: int = DEFAULT_K, cwd: str | None = None,
         subagents: str = "exclude", as_json: bool = False) -> int:
-    """``cwd`` is what "different project" is judged against; it does not
-    narrow the search."""
+    """``cwd`` decides which facts apply and what "different project" is judged
+    against; it does not narrow the search for leads."""
     if not query.strip():
         print("error: query is empty", file=sys.stderr)
         return 1
