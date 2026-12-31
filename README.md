@@ -274,11 +274,13 @@ AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session
    agent-history show 5d2c… --around 2026-06-14T22:03:11.120Z
 ```
 
-What leads promise is this. They read only the index and the facts that
-`search` reads for the same caller: a lead can show any 80 characters that a
-search result would show, and no more of the hit than that. Those characters
-get the standard redaction, and secrets in a few explicit forms
-(`password: …`, `--password …`, `PIN: …`, `scheme://:…@host`,
+Leads read only the index and the facts that the same caller can already
+search, and never show text of a hit that a search by that caller could not
+show: a lead can show any 80 characters that a search result would show, and no
+more of the hit than that. On a local index they also read neighbouring rows of
+the same message and session, to mask better and to print a command that opens
+the hit. The 80 characters get the standard redaction, and secrets in a few
+explicit forms (`password: …`, `--password …`, `PIN: …`, `scheme://:…@host`,
 `Authorization: …`) are masked too. Everything else in a lead is checked for
 its shape or not printed.
 
@@ -290,16 +292,18 @@ its shape or not printed.
 - Flags name another lead, session or fact, not its content. A newer statement
   that no lead's command opens is named by session and time.
 - `user` means the user's side of the chat, pasted text included.
-- The command opens the hit, or a `note:` line says that it may not and which
-  `--limit` to add. There is no command when the stored session, timestamp or
-  tenant is malformed. A project, machine or agent that does not look like one
+- The command opens the hit, or a `note:` line says that it may not and
+  suggests a `--limit` to try. There is no command when the stored session,
+  timestamp or tenant is malformed. A project, machine or agent that does not look like one
   reads `unknown`.
 - Matching curated [facts](#what-was-true-when-the-time-axis) in force are
-  shown above the leads, each part cut to the same 80 characters. For a name
+  shown above the leads, the value cut to the same 80 characters. For a name
   like `password`, `token` or `access` only the command that reads the value is
-  shown.
-- `--cwd PATH` (default: the current directory) decides the "different
-  project" flag. Unlike in `search`, it filters nothing.
+  shown. A subject or predicate of more than 40 characters, or one that would
+  need masking, reads `(name withheld)`.
+- `--cwd PATH` (default: the current directory) decides which scoped facts
+  apply and which leads are flagged "different project". Unlike in `search`, it
+  does not filter the leads.
 - Subagent transcripts are left out unless `--subagents include`, and so are
   messages one T3 Code agent sent another. Memory files, docs and command
   output are left out too, as far as the index can tell.
@@ -314,6 +318,10 @@ message a chunk sits:
   under the user, count as `user`. A tool result nested in a Hermes message
   counts as `agent`.
 - From a hub, the middle of a long command output can pass for a message.
+- A user message that contains a closing command-output tag without its opening
+  tag, or that begins with a harness marker (a `Heartbeat check:` line, an
+  `# AGENTS.md` dump), is taken for tool or harness text and is not a lead.
+  `search` still finds it.
 - From a hub, a hit at the very end of a message of more than about 26,000
   characters can be missing from what the command prints, without a note; so
   can one among many messages with the same timestamp.
