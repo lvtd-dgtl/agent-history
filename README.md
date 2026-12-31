@@ -274,34 +274,53 @@ AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session
    agent-history show 5d2c… --around 2026-06-14T22:03:11.120Z
 ```
 
+What leads promise is this. They read only the index and the facts that
+`search` reads for the same caller: a lead can show any 80 characters that a
+search result would show, and no more of the hit than that. Those characters
+get the standard redaction, and secrets in a few explicit forms
+(`password: …`, `--password …`, `PIN: …`, `scheme://:…@host`,
+`Authorization: …`) are masked too. Everything else in a lead is checked for
+its shape or not printed.
+
 - One lead per session, 5 by default (`-k`, at most 10). Up to half the places
   are held for what the user said; those come first, then agents, each in
   relevance order.
-- The snippet is the only text from the hit: one line, at most 80 characters.
-  Anything that looks like a secret is masked, harmless ids included. A chunk
-  from the middle of a long message can begin right after its `password=`:
-  when its start is in doubt, the snippet is from its next line (`… `), or
-  reads `(snippet withheld)`.
+- The snippet is one line and the only text from the hit. It reads `(snippet
+  withheld)` when it may start inside a secret whose label is not in view.
 - Flags name another lead, session or fact, not its content. A newer statement
   that no lead's command opens is named by session and time.
-- `user` means the user's side of the chat. Pasted text is in there, and so is
-  text an agent wrote where the transcript does not tell them apart: Codex
-  subagent briefs, prompts one agent sends another.
-- A `note:` line says when the hit may be out of view in what the command
-  prints (undated, or far into a long message). A hit whose stored session or
-  timestamp is malformed has no command.
+- `user` means the user's side of the chat, pasted text included.
+- The command opens the hit, or a `note:` line says that it may not and which
+  `--limit` to add. There is no command when the stored session, timestamp or
+  tenant is malformed. A project, machine or agent that does not look like one
+  reads `unknown`.
 - Matching curated [facts](#what-was-true-when-the-time-axis) in force are
-  shown above the leads, long values cut to the same 80 characters. For a name
+  shown above the leads, each part cut to the same 80 characters. For a name
   like `password`, `token` or `access` only the command that reads the value is
-  shown. A hub sends its three best matches of any scope, so one that applies
-  here can be missing.
+  shown.
 - `--cwd PATH` (default: the current directory) decides the "different
   project" flag. Unlike in `search`, it filters nothing.
-- Subagent transcripts are left out unless `--subagents include`. Memory
-  files, docs and command output are left out too, as far as the index can
-  tell: from a hub, the middle of a long command output can pass for a message,
-  and so can a tool result nested in a Hermes message, from anywhere.
+- Subagent transcripts are left out unless `--subagents include`, and so are
+  messages one T3 Code agent sent another. Memory files, docs and command
+  output are left out too, as far as the index can tell.
 - `--json` prints `header`, `facts` and `leads` with the same content.
+
+Known limits, most of them because search results do not say where in a
+message a chunk sits:
+
+- A password that is an ordinary word, or has no label in view, is shown, as
+  it is by `search`.
+- Codex subagent briefs, and prompts an agent wrote that the transcript files
+  under the user, count as `user`. A tool result nested in a Hermes message
+  counts as `agent`.
+- From a hub, the middle of a long command output can pass for a message.
+- From a hub, a hit at the very end of a message of more than about 26,000
+  characters can be missing from what the command prints, without a note; so
+  can one among many messages with the same timestamp.
+- A hub sends its three best facts of any scope, so one that applies here can
+  be missing.
+- A hub or shipper of version 0.21.1 or older skips the text output when it
+  turns up in a transcript, but not the `--json` form.
 
 It asks the same indexes as `search`, and a hub needs no upgrade for it. The
 command printed for a hub hit names the hub or tenant it must be read from.

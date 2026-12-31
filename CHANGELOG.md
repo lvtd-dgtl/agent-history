@@ -17,9 +17,10 @@ they have no corresponding tags.
   date and age, who spoke, machine, project, a redacted snippet of at most 80
   characters, flags (possibly superseded, different project) and the `show`
   command that opens it. Works against a local index and against a hub as it
-  is; no protocol change. A snippet that may start inside a secret is withheld,
-  and a lead says when its command may not show the hit. The loop guard also
-  recognises the `--json` form.
+  is; no protocol change. A lead shows at most what `search` would, with
+  the standard redaction plus a few explicit credential forms, and says when
+  its command may not show the hit. The loop guard also recognises the `--json`
+  form.
 
 ## [0.21.1] — 2026-12-11
 
