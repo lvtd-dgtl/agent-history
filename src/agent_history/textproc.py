@@ -1,6 +1,7 @@
 """Text normalisation shared by adapters and the indexer."""
 from __future__ import annotations
 
+import json
 import re
 
 MIN_CHARS = 20
@@ -18,14 +19,28 @@ INJECTION_MARKERS = (
 )
 
 
-# `leads --json` and the history_leads tool: the header is the first field.
-_JSON_HEADER = re.compile(r'\{\s*"header":\s*"')
+# How the header of `agent-history leads` begins (leads.py).
+LEADS_MARKER = "AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts."
 
 
 def is_injection(text: str) -> bool:
-    text = text.lstrip()
-    match = _JSON_HEADER.match(text)
-    return text[match.end() if match else 0:].startswith(INJECTION_MARKERS)
+    return text.lstrip().startswith(INJECTION_MARKERS) or is_leads_json(text)
+
+
+def is_leads_json(text: str) -> bool:
+    """Whether ``text`` is the output of `leads --json` or the history_leads
+    tool, and nothing else. What this matches never reaches the index, so a
+    message that only quotes the header, or adds a word to the output, is not
+    a match."""
+    if LEADS_MARKER not in text[:200] or not text.lstrip().startswith("{"):
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    return (isinstance(data, dict) and set(data) == {"header", "facts", "leads"}
+            and isinstance(data["header"], str) and data["header"].startswith(LEADS_MARKER)
+            and isinstance(data["facts"], list) and isinstance(data["leads"], list))
 
 # Long base64-ish runs are embedded payloads (images, archives, keys). Embedding
 # them wastes time and produces vectors that match nothing meaningful.

@@ -27,6 +27,7 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 import uuid
@@ -377,15 +378,15 @@ def leads(identity: Identity | None, query: str, *, k: int = leads_engine.DEFAUL
                           f"{', '.join(leads_engine.SUBAGENT_MODES)}")
     with _tenant_index(identity.tenant):
         try:
-            pool = leads_engine.local_pool(query, subagents=subagents)
-        except store.StoreError as exc:
-            raise ToolFailure(str(exc)) from None
-        except embed.EmbedError as exc:
-            raise ToolFailure(f"embedding unavailable ({exc})") from None
-        if identity.tenant:
-            # The commands are run elsewhere, against this hub's tenant.
-            pool = [{**hit, "tenant": identity.tenant} for hit in pool]
-        return leads_engine.build(query, pool, k=k, cwd=cwd or None, subagents=subagents)
+            pool = leads_engine.local_pool(query, subagents=subagents, cwd=cwd or None)
+            if identity.tenant:
+                # The commands are run elsewhere, against this hub's tenant.
+                pool = [{**hit, "tenant": identity.tenant} for hit in pool]
+            return leads_engine.build(query, pool, k=k, cwd=cwd or None,
+                                      subagents=subagents)
+        except (store.StoreError, embed.EmbedError, sqlite3.Error):
+            # Fixed wording: these can carry paths, URLs or upstream text.
+            raise ToolFailure(leads_engine.local_error()) from None
 
 
 def show_session(identity: Identity | None, session: str, *,
