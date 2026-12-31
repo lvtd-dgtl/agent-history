@@ -94,9 +94,10 @@ def _one_line(text) -> str:
 _LABEL = r"(?:password|passwd|passphrase|pwd|secret|token|credentials?|api[ _-]?key)"
 _MORE_SECRETS = (
     re.compile(r"\bahmcp_[A-Za-z0-9_-]{8,}()"),                 # mcp_auth.new_token
-    re.compile(r"(?i)" + _LABEL + r"[\w.-]*[\"']?\s*[:=]\s*(?P<q>[\"'])"
-               r"(?P<secret>[^\n]+?)(?:(?P=q)|\n|\Z)"),          # quoted, spaces and all
-    re.compile(r"(?i)\b" + _LABEL + r"\s+(?:is|was)\s+(?P<secret>\S+)"),
+    # What follows a label, short or of several words, and also what is left
+    # of one that was partly redacted before it was stored.
+    re.compile(r"(?i)" + _LABEL + r"(?:[\w.-]*[\"']?\s*[:=]|\s+(?:is|was)\b)\s*"
+               r"(?P<secret>[^\n]{1,80})"),
 )
 _RUN = re.compile(r"\[REDACTED:[a-z_]+\]|[^\s\"'`,;()\[\]{}<>|]{8,}")
 _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-][\d:]+)?")
@@ -128,8 +129,7 @@ def _secret_spans(text: str) -> list[redact.Span]:
     for pattern in _MORE_SECRETS:
         for match in pattern.finditer(text):
             group = "secret" if "secret" in pattern.groupindex else 0
-            if not match.group(group).startswith("[REDACTED:"):
-                found.append((*match.span(group), "value"))
+            found.append((*match.span(group), "value"))
     found += [(*match.span(), "value") for match in _RUN.finditer(text)
               if not match.group().startswith("[") and _token_like(match.group())]
     out: list[redact.Span] = []
