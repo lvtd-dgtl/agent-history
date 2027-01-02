@@ -818,7 +818,8 @@ cron safety net for sessions killed without a hook:
 Shipped records are keyed by session id + timestamp + role + text, not by file
 path, so moving a transcript between `~/.claude/projects/<dir>/` folders
 re-sends and re-indexes nothing. After upgrading, run
-`agent-history ship --migrate-keys` once *before* moving files.
+`agent-history ship --migrate-keys` once *before* moving files. If it could not
+read something it says so and exits 1: fix that and run it again.
 
 ## Hub (central history)
 
@@ -857,10 +858,15 @@ and only ever saves work, since every record is still checked against what was
 already sent.
 
 No `stat` shows every change, so a run also reads everything when the last
-full read is over 24 hours old (`AGENT_HISTORY_SHIP_FULL_HOURS`; `0` turns
-this off), on the first run after an upgrade, and with `--full`. It says so
-when it does, and one that is cut short goes on in the next run. A file that
-cannot be read is named on stderr and tried again; it does not stop the rest.
+full read is over 24 hours old (`AGENT_HISTORY_SHIP_FULL_HOURS`; `0` or less
+turns this off), on the first run after an upgrade, when the saved time of the
+last one is missing or not valid, and with `--full`. It says so when it does,
+and one that is cut short goes on in the next run. Setting the clock back by
+less than a day can delay the daily read, to about two days at most.
+
+A file or record that cannot be read or sent is named on stderr and tried
+again on the next run; the rest still ships. Only a failure to write the
+batches or `ship.db` stops a run.
 
 Run it from a timer (`deploy/machine/`: a systemd user unit every 2
 minutes). With `AGENT_HISTORY_HUB_INGEST` set, the SessionEnd/PreCompact
@@ -1515,7 +1521,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_REDACT` | off (on under strict) | `on` replaces secrets with typed markers at ingest; `off` forces verbatim even under strict. Never applies to `ship` (always redacts) or a hub (always on) |
 | `AGENT_HISTORY_MACHINE` | short hostname | This machine's name in a shared index |
 | `AGENT_HISTORY_HUB_INGEST` | – | rsync destination for `ship`, e.g. `ahub@host:` |
-| `AGENT_HISTORY_SHIP_FULL_HOURS` | `24` | `ship` re-reads all history when its last full read is older than this; `0` turns that off |
+| `AGENT_HISTORY_SHIP_FULL_HOURS` | `24` | `ship` re-reads all history when its last full read is older than this; `0` or less turns that off |
 | `AGENT_HISTORY_HUB_KEY` | – | ssh identity file for uploads |
 | `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results |
 | `AGENT_HISTORY_REMOTE_KEY` | – | ssh identity file for hub searches |
