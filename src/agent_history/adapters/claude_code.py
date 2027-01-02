@@ -151,27 +151,28 @@ class ClaudeCodeAdapter:
         except OSError as exc:
             raise Unreadable(str(path)) from exc
         with handle:
-            offset, saved, parents = 0, None, set()
+            offset, bridges, fork, parents = 0, {}, {}, set()
             hasher = hashlib.sha256()
             if position and _parents_known(known, position):
                 _hash_up_to(handle, position["offset"], hasher)
                 if hasher.hexdigest() == position["sha256"]:
-                    offset, saved = position["offset"], position["state"]
+                    offset = position["offset"]
+                    bridges = dict(position["bridges"])
+                    fork = dict(position["fork"])
                     parents.update(position["parents"])
                 else:
                     hasher = hashlib.sha256()
             dropped = _Dropped(known)
-            records, end, state = self.read_tail(
-                path, offset, saved, parents=dropped, live=live,
-                handle=handle, hasher=hasher)
+            records, end = self._read_from(
+                handle, path, offset, bridges, fork, dropped, live=live,
+                hasher=hasher)
         return records, {"offset": end, "sha256": hasher.hexdigest(),
-                         "state": state,
+                         "bridges": bridges, "fork": fork,
                          "parents": sorted(parents | dropped.names)}
 
     def read_tail(self, path: Path, offset: int = 0,
                   bridges: dict | None = None, *, parents=None,
-                  drop_copies: bool = False, live: dict | None = None,
-                  handle: BinaryIO | None = None, hasher=None,
+                  drop_copies: bool = False,
                   ) -> tuple[list[Record], int, dict]:
         """Records from ``path`` starting at byte ``offset``.
 
@@ -189,23 +190,38 @@ class ClaudeCodeAdapter:
         fork's copies of them are dropped (built from this adapter's files
         when not given); ``drop_copies`` drops every copied line (a job never
         ships another session's history).
-
-        ``live`` is the sessions/*.json bridge map when the caller wants it
-        kept out of ``state``: the transcript's own line then still wins over
-        it, and a later read uses that day's map. ``handle`` is the open file
-        to read from, and ``hasher`` is fed exactly the bytes consumed.
         """
-        out: list[Record] = []
-        state = dict(getattr(self, "_bridges", {})) if live is None else {}
+        state = dict(getattr(self, "_bridges", {}))
         state.update(bridges or {})
-        fork = dict(state.get(_FORK) or {}) if offset else {}
+        # A transcript may name a session "_fork": then this is a bridge id.
+        fork = state.get(_FORK)
+        fork = dict(fork) if offset and isinstance(fork, dict) else {}
         if parents is None:
             parents = self._known_parents()
-        if handle is None:
-            try:
-                handle = path.open("rb")
-            except OSError:
-                return [], offset, state
+        try:
+            handle = path.open("rb")
+        except OSError:
+            return [], offset, state
+        if isinstance(state.get(_FORK), dict):
+            del state[_FORK]
+        records, end = self._read_from(handle, path, offset, state, fork,
+                                       parents, drop_copies=drop_copies)
+        if fork:
+            state[_FORK] = fork
+        return records, end, state
+
+    def _read_from(self, handle: BinaryIO, path: Path, offset: int,
+                   bridges: dict, fork: dict, parents, *,
+                   drop_copies: bool = False, live: dict | None = None,
+                   hasher=None) -> tuple[list[Record], int]:
+        """`read_tail` on an open file, which it closes.
+
+        ``bridges`` and ``fork`` are updated in place. ``live`` is the
+        sessions/*.json bridge map when it is to stay out of ``bridges``: the
+        transcript's own line then still wins over it, and a later read uses
+        that day's map. ``hasher`` is fed exactly the bytes consumed.
+        """
+        out: list[Record] = []
         # <proj>/<session>/subagents/agent-<id>.jsonl
         in_subagents = path.parent.name == "subagents"
         file_agent_id = clean_agent_id(
@@ -229,7 +245,7 @@ class ClaudeCodeAdapter:
                 if role == "bridge-session":
                     bridge = entry.get("bridgeSessionId")
                     if entry.get("sessionId") and _bridge_kind(bridge):
-                        state[entry["sessionId"]] = bridge
+                        bridges[entry["sessionId"]] = bridge
                     continue
                 if role not in ("user", "assistant"):
                     continue
@@ -295,15 +311,13 @@ class ClaudeCodeAdapter:
         for record in out:
             if fork_of:
                 record = dataclasses.replace(record, fork_of=fork_of)
-            bridge = (state.get(record.session_id)
+            bridge = (bridges.get(record.session_id)
                       or (live or {}).get(record.session_id))
             if bridge:
                 record = dataclasses.replace(
                     record, aliases=((_bridge_kind(bridge), bridge),))
             final.append(record)
-        if fork:
-            state[_FORK] = fork
-        return final, end, state
+        return final, end
 
     def _known_parents(self) -> "_KnownParents":
         """Parents for a tail read that was not given any: built once per
