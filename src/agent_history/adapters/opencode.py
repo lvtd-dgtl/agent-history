@@ -15,12 +15,13 @@ import datetime
 import json
 import sqlite3
 import urllib.parse
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, Source, Unreadable, read_all
 
 AGENT = "opencode"
 
@@ -35,8 +36,11 @@ class OpenCodeAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for path in self.roots():
-            yield from self._read_db(path)
+            yield Source(str(path), partial(self._read_db, path))
 
     def _read_db(self, path: Path) -> Iterator[Record]:
         try:
@@ -44,8 +48,8 @@ class OpenCodeAdapter:
             # parsed as URI syntax and open the wrong file.
             db = sqlite3.connect(
                 f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
-        except sqlite3.Error:
-            return
+        except sqlite3.Error as exc:
+            raise Unreadable(str(path)) from exc
         try:
             sessions = {
                 sid: (directory or "", title or "")
@@ -85,8 +89,8 @@ class OpenCodeAdapter:
                     role=role,
                     text=scrub(text),
                 )
-        except sqlite3.Error:
-            return
+        except sqlite3.Error as exc:
+            raise Unreadable(str(path)) from exc
         finally:
             db.close()
 

@@ -19,12 +19,13 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, Source, Unreadable, read_all
 from ._sqlite import open_readonly
 
 AGENT = "hermes"
@@ -40,18 +41,21 @@ class HermesAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for path in self.roots():
-            yield from self._read_db(path)
+            yield Source(str(path), partial(self._read_db, path))
 
     def _read_db(self, path: Path) -> Iterator[Record]:
         profile = path.parent.name  # .hermes-ops, .hermes-family, ...
         with open_readonly(path) as db:
             if db is None:
-                return
+                raise Unreadable(str(path))
             try:
                 yield from self._read(db, path, profile)
-            except sqlite3.Error:
-                return
+            except sqlite3.Error as exc:
+                raise Unreadable(str(path)) from exc
 
     def _read(self, db: sqlite3.Connection, path: Path,
               profile: str) -> Iterator[Record]:

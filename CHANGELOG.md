@@ -21,11 +21,28 @@ they have no corresponding tags.
   the standard redaction plus a few explicit credential forms, and says when
   its command may not show the hit. The loop guard also recognises the `--json`
   form.
+- `ship --full` re-reads all history on demand, as a repair.
+
+### Changed
+- **`ship` reads only what changed.** Every run used to parse all history on
+  the machine and drop what was already sent. Now an unchanged file is
+  skipped, and a Claude Code transcript that grew is read from where the last
+  run stopped (a hash of the earlier bytes guards against a rewritten file).
+  Other files are read whole when they change, and databases on every run.
+  What is shipped is the same.
+- `ship` still reads everything on the first run after an upgrade and when the
+  last full read is over 24 hours old or its saved time is not valid
+  (`AGENT_HISTORY_SHIP_FULL_HOURS`, `0` to turn the daily read off), and
+  re-sends nothing.
 
 ### Fixed
 - A curated fact read within the same clock tick it was set in (up to about
   15 ms on Windows before Python 3.13) could be missing, because its stored
   start is rounded to the microsecond and "now" was not.
+- One unreadable or malformed source or record no longer stops `ship`: it is
+  named on stderr, the rest is shipped, and it is tried again on the next run.
+- `ship --migrate-keys` no longer counts as done when a source could not be
+  read: it names the source, exits 1, and the next run tries again.
 
 ## [0.21.1] — 2026-12-11
 
