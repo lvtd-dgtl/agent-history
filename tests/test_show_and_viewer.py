@@ -118,3 +118,61 @@ def test_viewer_binds_loopback_and_serves_the_api(conversation, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_around_compares_instants_across_offsets(conversation):
+    rows = show.rows_for("s1", around="2025-12-31T23:02:00-05:00", limit=1)
+    assert rows[0]["timestamp"] == "2026-01-01T04:00:00Z"
+
+
+def test_show_marks_utc_without_changing_json(conversation, capsys):
+    rows = show.rows_for("s1", limit=1)
+    show.render("s1", rows, as_json=False)
+    assert "2026-01-01T06:00:00Z" in capsys.readouterr().out
+    show.render("s1", rows, as_json=True, tz="local")
+    assert "2026-01-01T06:00:00Z" in capsys.readouterr().out
+
+
+def test_hub_local_time_is_rendered_on_client(conversation, monkeypatch, capsys):
+    from agent_history import search
+    rows = show.rows_for("s1", limit=1)
+    monkeypatch.setattr(show.config, "remote_url", lambda: "ssh://hub")
+    monkeypatch.setattr(show.timeaxis, "display", lambda stamp, tz, **kw: "client-" + tz)
+
+    def answer(command):
+        assert "--json" in command and "--tz" not in command
+        return [dict(row, score=None, distance=None, tenant="team") for row in rows]
+
+    monkeypatch.setattr(show.remote, "query_json", answer)
+    monkeypatch.setattr(show.remote, "passthrough", lambda command: 1)
+    assert show.run("s1", where="hub", tz="local") == 0
+    output = capsys.readouterr().out
+    assert "client-local" in output and "tenant=team" in output
+    assert search.run("query", where="hub", tz="local") == 0
+    assert "client-local" in capsys.readouterr().out
+
+
+def test_around_minute_selects_hit_in_that_minute(conversation):
+    put(conversation, 'preceding minute', ts='2026-01-02T03:59:59Z', session='minute')
+    put(conversation, 'matching minute', ts='2026-01-02T04:00:59Z', session='minute')
+    assert show.rows_for('minute', around='2026-01-02T04:00Z', limit=1)[0]['text'] == 'matching minute'
+
+
+def test_around_unknown_zone_uses_wall_clock(conversation):
+    put(conversation, 'noon', ts='2026-01-03T12:00:00', session='naive')
+    put(conversation, 'later', ts='2026-01-03T17:00:00', session='naive')
+    assert show.rows_for('naive', around='2026-01-03T12:00:00-05:00', limit=1)[0]['text'] == 'noon'
+
+
+def test_hub_local_search_fetches_full_text(conversation, monkeypatch, capsys):
+    from agent_history import search
+    rows = show.rows_for('s1', limit=1)
+    monkeypatch.setattr(search.config, 'remote_url', lambda: 'ssh://hub')
+
+    def answer(command):
+        assert '--json' in command and '--full' in command
+        return [dict(row, score=None, distance=None) for row in rows]
+
+    monkeypatch.setattr(search.remote, 'query_json', answer)
+    assert search.run('query', where='hub', tz='local') == 0
+    assert 'message number' in capsys.readouterr().out
