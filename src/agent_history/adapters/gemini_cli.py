@@ -19,12 +19,13 @@ never opened.
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, Source, Unreadable, read_all
 
 AGENT = "gemini-cli"
 
@@ -42,9 +43,12 @@ class GeminiCliAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for chat in sorted(root.glob("*/chats/*.jsonl")):
-                yield from self._read_chat(chat)
+                yield Source(str(chat), (chat,), partial(self._read_chat, chat))
 
     def _read_chat(self, path: Path) -> Iterator[Record]:
         cwd = _project_root(path.parent.parent)
@@ -52,8 +56,8 @@ class GeminiCliAdapter:
         messages: dict[str, dict] = {}
         try:
             handle = path.open(encoding="utf-8", errors="replace")
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
         with handle as lines:
             for line in lines:
                 try:

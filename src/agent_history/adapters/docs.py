@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import datetime
 import os
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, Source, Unreadable, read_all
 
 AGENT = "docs"
 
@@ -60,10 +61,17 @@ class DocsAdapter:
         # records: a file shrunk below MIN_CHARS yields nothing but was
         # still read, and its old chunks must still be refreshed away.
         self.scanned: set[str] = set()
+        for source in self.sources():
+            self.scanned.add(str(source.files[0]))
+            yield from read_all([source])
+
+    def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for path in _eligible_files(root):
-                self.scanned.add(str(path))
-                yield from self._read_doc(root, path)
+                # The root is part of a record's identity (its session id is
+                # the path below it), so it is part of the key.
+                yield Source(f"{root}|{path}", (path,),
+                             partial(self._read_doc, root, path))
 
     def watch_files(self) -> Iterator[Path]:
         """Files whose mtimes decide `trigger --if-changed`.
@@ -78,8 +86,8 @@ class DocsAdapter:
         try:
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             mtime = path.stat().st_mtime
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
         if len(text) < MIN_CHARS:
             return
         yield Record(

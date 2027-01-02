@@ -13,12 +13,13 @@ indexed twice.
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record, origin_parts
+from . import Record, Source, Unreadable, origin_parts, read_all
 
 AGENT = "codex"
 
@@ -64,8 +65,11 @@ class CodexAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for path in self._rollout_files():
-            yield from self._read_rollout(path)
+            yield Source(str(path), (path,), partial(self._read_rollout, path))
 
     def _rollout_files(self) -> list[Path]:
         files: list[Path] = []
@@ -76,8 +80,8 @@ class CodexAdapter:
     def _read_rollout(self, path: Path) -> Iterator[Record]:
         try:
             handle = path.open(encoding="utf-8", errors="replace")
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
         session_id = path.stem
         cwd = ""
         with handle as lines:

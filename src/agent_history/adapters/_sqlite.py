@@ -53,6 +53,13 @@ def open_readonly(path: Path) -> Iterator[sqlite3.Connection | None]:
             db.close()
 
 
+def watched(path: Path) -> tuple[Path, ...]:
+    """The files a commit to ``path`` shows up in: the database, and the
+    -wal (or rollback journal) that holds it until a checkpoint."""
+    return (path, path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-journal"))
+
+
 SNAPSHOT_TRIES = 4
 
 

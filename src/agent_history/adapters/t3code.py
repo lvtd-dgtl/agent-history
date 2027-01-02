@@ -31,13 +31,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
-from ._sqlite import open_readonly
+from . import Record, Source, Unreadable, read_all
+from ._sqlite import open_readonly, watched
 
 AGENT = "t3code"  # the source; records carry the provider driver as agent
 
@@ -64,14 +65,20 @@ class T3CodeAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for path in self.roots():
-            with open_readonly(path) as db:
-                if db is None:
-                    continue
-                try:
-                    yield from self._read(db, path)
-                except sqlite3.Error:
-                    continue
+            yield Source(str(path), watched(path), partial(self._read_db, path))
+
+    def _read_db(self, path: Path) -> Iterator[Record]:
+        with open_readonly(path) as db:
+            if db is None:
+                raise Unreadable(str(path))
+            try:
+                yield from self._read(db, path)
+            except sqlite3.Error as exc:
+                raise Unreadable(str(path)) from exc
 
     def _read(self, db: sqlite3.Connection, path: Path) -> Iterator[Record]:
         # One (driver, instance) pair per provider thread; the pair is native

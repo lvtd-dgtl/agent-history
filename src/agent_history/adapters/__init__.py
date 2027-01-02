@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Iterator, Protocol, runtime_checkable
+from typing import Callable, Iterable, Iterator, Protocol, runtime_checkable
 
 from .. import config
 
@@ -92,6 +92,44 @@ class Record:
     fork_of: str | None = None
 
 
+class Unreadable(Exception):
+    """A source could not be read, or not to its end.
+
+    Whatever was yielded before it is good; the source must be tried again."""
+
+
+@dataclass(frozen=True)
+class Source:
+    """One independently readable piece of an adapter's history.
+
+    ``records()`` is every source read in turn, so a reader that skips the
+    sources that did not change sees exactly what a full scan would.
+    """
+
+    # Names the source within its adapter, for a saved read position.
+    key: str
+    # The files whose stat shows whether the source changed. The first one is
+    # the source itself; the others may be absent (a database's -wal).
+    files: tuple[Path, ...]
+    # Every record. Raises Unreadable instead of ending early.
+    read: Callable[[], Iterable[Record]]
+    # Append-only sources only: the records past a saved position (None: from
+    # the start) and the new position, which must survive a JSON round trip.
+    resume: Callable[[dict | None], tuple[list[Record], dict]] | None = None
+    # False when the records also depend on something outside ``files`` that
+    # has changed since the position was saved.
+    intact: Callable[[dict | None], bool] | None = None
+
+
+def read_all(sources: Iterable[Source]) -> Iterator[Record]:
+    """Every record of every source, passing over what cannot be read."""
+    for source in sources:
+        try:
+            yield from source.read()
+        except Unreadable:
+            continue
+
+
 @runtime_checkable
 class Adapter(Protocol):
     name: str
@@ -103,7 +141,10 @@ class Adapter(Protocol):
         """Directories and files to watch for changes."""
 
     def records(self) -> Iterator[Record]:
-        """Every indexable message this agent has stored."""
+        """Every indexable message this agent has stored.
+
+        An adapter may also have ``sources()``, yielding `Source` objects;
+        `ship` uses it to skip what has not changed."""
 
 
 # Agents whose records arrive only through `agent-history import` (a data

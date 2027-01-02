@@ -24,12 +24,13 @@ import datetime
 import json
 import time
 import urllib.parse
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, Source, Unreadable, read_all
 
 AGENT = "grok"
 
@@ -38,6 +39,8 @@ _ROLES = {"user_message_chunk": "user", "agent_message_chunk": "assistant"}
 
 class GrokAdapter:
     name = AGENT
+    # A file younger than this may still hold back a message, so a reader that
+    # skips unchanged files must not call it finished yet.
     settle_seconds = 30.0
 
     def roots(self) -> list[Path]:
@@ -47,9 +50,13 @@ class GrokAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for updates in sorted(root.glob("*/*/updates.jsonl")):
-                yield from self._read_session(updates)
+                yield Source(str(updates), (updates,),
+                             partial(self._read_session, updates))
 
     def _read_session(self, updates: Path) -> Iterator[Record]:
         session_dir = updates.parent
@@ -58,8 +65,8 @@ class GrokAdapter:
         try:
             began = updates.stat()
             handle = updates.open(encoding="utf-8", errors="replace")
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(updates)) from exc
         role = ""
         stamp = 0.0
         parts: list[str] = []
@@ -98,8 +105,8 @@ class GrokAdapter:
         # read began and has been quiet for the settle interval, judged now.
         try:
             now = updates.stat()
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(updates)) from exc
         if ((now.st_size, now.st_mtime_ns) == (began.st_size, began.st_mtime_ns)
                 and time.time() - now.st_mtime >= self.settle_seconds):
             yield from flush()

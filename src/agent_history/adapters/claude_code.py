@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import hashlib
 import json
 import re
+from functools import partial
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import (Record, clean_agent_id, clean_agent_type, clean_session_ref,
-               origin_parts)
+from . import (Record, Source, Unreadable, clean_agent_id, clean_agent_type,
+               clean_session_ref, origin_parts, read_all)
 
 AGENT = "claude-code"
 
@@ -61,15 +63,21 @@ class ClaudeCodeAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
-        self._bridges = self._session_bridges()
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
+        live = self._bridges = self._session_bridges()
         files = self._transcript_files()
         # Sessions whose transcript this scan covers: only their copies can
         # be dropped from a fork, since only then is the text kept elsewhere.
         known = self._parents = _KnownParents(files)
         for path in files:
-            yield from self._read_transcript(path, known)
+            yield Source(str(path), (path,),
+                         partial(self._read_transcript, path, known),
+                         resume=partial(self._resume, path, known, live),
+                         intact=partial(_parents_known, known))
         for path in self._memory_files():
-            yield from self._read_memory(path)
+            yield Source(str(path), (path,), partial(self._memory_record, path))
 
     # ------------------------------------------------------------------ files
 
@@ -128,9 +136,42 @@ class ClaudeCodeAdapter:
             path, 0, parents=known, drop_copies=drop_copies)
         yield from records
 
+    def _resume(self, path: Path, known: "_KnownParents", live: dict,
+                position: dict | None) -> tuple[list[Record], dict]:
+        """Records past ``position`` and the position after them.
+
+        The offset is used only when the bytes before it are, by hash, the
+        ones already read, and every parent whose copies were dropped there
+        is still known. Anything else (a transcript rewritten, replaced or
+        truncated; a parent's file deleted) reads the file from the start.
+        Hashing costs a small fraction of parsing.
+        """
+        try:
+            handle = path.open("rb")
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
+        with handle:
+            offset, saved, parents = 0, None, set()
+            hasher = hashlib.sha256()
+            if position and _parents_known(known, position):
+                _hash_up_to(handle, position["offset"], hasher)
+                if hasher.hexdigest() == position["sha256"]:
+                    offset, saved = position["offset"], position["state"]
+                    parents.update(position["parents"])
+                else:
+                    hasher = hashlib.sha256()
+            dropped = _Dropped(known)
+            records, end, state = self.read_tail(
+                path, offset, saved, parents=dropped, live=live,
+                handle=handle, hasher=hasher)
+        return records, {"offset": end, "sha256": hasher.hexdigest(),
+                         "state": state,
+                         "parents": sorted(parents | dropped.names)}
+
     def read_tail(self, path: Path, offset: int = 0,
                   bridges: dict | None = None, *, parents=None,
-                  drop_copies: bool = False,
+                  drop_copies: bool = False, live: dict | None = None,
+                  handle: BinaryIO | None = None, hasher=None,
                   ) -> tuple[list[Record], int, dict]:
         """Records from ``path`` starting at byte ``offset``.
 
@@ -148,17 +189,23 @@ class ClaudeCodeAdapter:
         fork's copies of them are dropped (built from this adapter's files
         when not given); ``drop_copies`` drops every copied line (a job never
         ships another session's history).
+
+        ``live`` is the sessions/*.json bridge map when the caller wants it
+        kept out of ``state``: the transcript's own line then still wins over
+        it, and a later read uses that day's map. ``handle`` is the open file
+        to read from, and ``hasher`` is fed exactly the bytes consumed.
         """
         out: list[Record] = []
-        state = dict(getattr(self, "_bridges", {}))
+        state = dict(getattr(self, "_bridges", {})) if live is None else {}
         state.update(bridges or {})
         fork = dict(state.get(_FORK) or {}) if offset else {}
         if parents is None:
             parents = self._known_parents()
-        try:
-            handle = path.open("rb")
-        except OSError:
-            return [], offset, state
+        if handle is None:
+            try:
+                handle = path.open("rb")
+            except OSError:
+                return [], offset, state
         # <proj>/<session>/subagents/agent-<id>.jsonl
         in_subagents = path.parent.name == "subagents"
         file_agent_id = clean_agent_id(
@@ -173,6 +220,8 @@ class ClaudeCodeAdapter:
                 if entry is _BAD and not complete:
                     break  # half-written last line: retry from here next time
                 end += len(raw)
+                if hasher is not None:
+                    hasher.update(raw)
                 if entry is _BAD or not isinstance(entry, dict) \
                         or entry.get("isMeta"):
                     continue
@@ -246,7 +295,8 @@ class ClaudeCodeAdapter:
         for record in out:
             if fork_of:
                 record = dataclasses.replace(record, fork_of=fork_of)
-            bridge = state.get(record.session_id)
+            bridge = (state.get(record.session_id)
+                      or (live or {}).get(record.session_id))
             if bridge:
                 record = dataclasses.replace(
                     record, aliases=((_bridge_kind(bridge), bridge),))
@@ -265,10 +315,16 @@ class ClaudeCodeAdapter:
 
     def _read_memory(self, path: Path) -> Iterator[Record]:
         try:
+            yield from self._memory_record(path)
+        except Unreadable:
+            return
+
+    def _memory_record(self, path: Path) -> Iterator[Record]:
+        try:
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             mtime = path.stat().st_mtime
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
         if len(text) < MIN_CHARS:
             return
         yield Record(
@@ -327,6 +383,38 @@ class _KnownParents:
             self._cache[session] = any(
                 _has_own_entry(p) for p in self._paths[session])
         return self._cache[session]
+
+
+class _Dropped:
+    """A view of `_KnownParents` that notes which parents it vouched for:
+    the ones whose copied lines a read therefore left out."""
+
+    def __init__(self, known: _KnownParents) -> None:
+        self._known = known
+        self.names: set[str] = set()
+
+    def __contains__(self, session: object) -> bool:
+        if session in self._known:
+            self.names.add(session)
+            return True
+        return False
+
+
+def _parents_known(known: _KnownParents, position: dict | None) -> bool:
+    """Whether every parent relied on at ``position`` still has its own text.
+
+    Once a parent's file is gone, the fork's copies are the only record."""
+    return all(p in known for p in (position or {}).get("parents", ()))
+
+
+def _hash_up_to(handle: BinaryIO, length: int, hasher) -> None:
+    """Feed the first ``length`` bytes (fewer if the file is shorter)."""
+    while length > 0:
+        block = handle.read(min(length, 1 << 20))
+        if not block:
+            return
+        hasher.update(block)
+        length -= len(block)
 
 
 def _has_own_entry(path: Path) -> bool:

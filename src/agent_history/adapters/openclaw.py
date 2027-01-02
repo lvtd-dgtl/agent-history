@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import datetime
 import json
+from functools import partial
 from pathlib import Path
 from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record
+from . import Record, Source, Unreadable, read_all
 
 AGENT = "openclaw"
 
@@ -46,11 +47,16 @@ class OpenClawAdapter:
         return bool(self.roots())
 
     def records(self) -> Iterator[Record]:
+        yield from read_all(self.sources())
+
+    def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for path in self._session_files(root):
-                yield from self._read_transcript(path)
+                yield Source(str(path), (path,),
+                             partial(self._read_transcript, path))
             for path in self._workspace_markdown(root):
-                yield from self._read_markdown(path)
+                yield Source(str(path), (path,),
+                             partial(self._read_markdown, path))
 
     # ------------------------------------------------------------------ files
 
@@ -67,8 +73,8 @@ class OpenClawAdapter:
     def _read_transcript(self, path: Path) -> Iterator[Record]:
         try:
             handle = path.open(encoding="utf-8", errors="replace")
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
         session_id = path.stem
         cwd = ""
         with handle as lines:
@@ -122,8 +128,8 @@ class OpenClawAdapter:
         try:
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             mtime = path.stat().st_mtime
-        except OSError:
-            return
+        except OSError as exc:
+            raise Unreadable(str(path)) from exc
         if len(text) < MIN_CHARS:
             return
         yield Record(
