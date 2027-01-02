@@ -59,6 +59,17 @@ def test_before_any_value_there_is_nothing(capsys):
     assert "(no facts in force)" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("fraction", [0.0, 0.1234567, 0.1234563, 0.9999998])
+def test_a_fact_is_in_force_at_the_clock_reading_it_was_set_at(monkeypatch, fraction):
+    """Windows' clock stands still for some 15 ms before Python 3.13, and the
+    stored start can be rounded up past the reading it came from."""
+    now = 1767200000 + fraction
+    monkeypatch.setattr(facts.time, "time", lambda: now)
+    fact = facts.build("hub", "version", "0.21.1")
+    assert [f["value"] for f in facts.current([fact])] == ["0.21.1"]
+    assert facts.current([fact], as_of=now - 2e-6) == []
+
+
 def test_retire_ends_a_value_but_keeps_it_in_history(capsys):
     fact_cli("set", "winch-bot", "host", "lvtd-fleet-1", "--since", "2026-06-01")
     fact_cli("retire", "winch-bot", "host", "--since", "2026-10-01")

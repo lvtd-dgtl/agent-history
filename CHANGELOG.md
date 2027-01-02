@@ -11,6 +11,22 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Added
+- **`agent-history leads "<query>"`** and the `history_leads` MCP tool: up to
+  5 (`-k`, max 10) pointers to past sessions instead of excerpts. Each has the
+  date and age, who spoke, machine, project, a redacted snippet of at most 80
+  characters, flags (possibly superseded, different project) and the `show`
+  command that opens it. Works against a local index and against a hub as it
+  is; no protocol change. A lead shows at most what `search` would, with
+  the standard redaction plus a few explicit credential forms, and says when
+  its command may not show the hit. The loop guard also recognises the `--json`
+  form.
+
+### Fixed
+- A curated fact read within the same clock tick it was set in (up to about
+  15 ms on Windows before Python 3.13) could be missing, because its stored
+  start is rounded to the microsecond and "now" was not.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

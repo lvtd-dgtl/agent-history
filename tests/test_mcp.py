@@ -126,7 +126,8 @@ def test_tool_listing_follows_the_token_scope(hub):
 
     read = run_calls(hub["tokens"]["read"], names)
     write = run_calls(hub["tokens"]["write"], names)
-    assert set(read) == {"history_recall", "history_show", "history_fact_get"}
+    assert set(read) == {"history_recall", "history_show", "history_fact_get",
+                         "history_leads"}
     assert set(write) == {"history_record", "history_note", "history_fact"}
     assert read["history_recall"].annotations.read_only_hint is True
     assert write["history_record"].annotations.read_only_hint is False
@@ -151,7 +152,8 @@ def test_no_tool_can_change_or_delete_history(hub):
     # history_fact only ever adds a row (retiring a value is a row too).
     assert run_calls(combined, names) == {"history_recall", "history_show",
                                           "history_record", "history_note",
-                                          "history_fact", "history_fact_get"}
+                                          "history_fact", "history_fact_get",
+                                          "history_leads"}
 
 
 def test_modern_protocol_clients_work_too(hub):
@@ -159,7 +161,7 @@ def test_modern_protocol_clients_work_too(hub):
         return {t.name for t in (await client.list_tools()).tools}
 
     assert run_calls(hub["tokens"]["read"], names, mode="auto") == {
-        "history_recall", "history_show", "history_fact_get"}
+        "history_recall", "history_show", "history_fact_get", "history_leads"}
 
 
 # ------------------------------------------------------------------- recall
@@ -603,7 +605,8 @@ def test_in_process_server_with_a_fixed_identity(hub):
             return names, denied, found
 
     names, denied, found = anyio.run(main)
-    assert names == {"history_recall", "history_show", "history_fact_get"}
+    assert names == {"history_recall", "history_show", "history_fact_get",
+                     "history_leads"}
     assert denied.is_error and data(found)["count"] >= 1
 
 

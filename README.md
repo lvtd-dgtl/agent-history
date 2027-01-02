@@ -193,6 +193,7 @@ $ agent-history search "query" --since 30d  # only the last 30 days
 $ agent-history search "query" --as-of 2026-09-01  # the past as it stood then
 $ agent-history search "query" --recency 30d       # lean toward recent chunks
 $ agent-history "query"                     # `search` is the default
+$ agent-history leads "query"               # where to look: pointers, no excerpts
 
 $ agent-history fact set lvtd-fleet-1 ssh linuxuser@100.103.244.8
 $ agent-history fact get lvtd-fleet-1 --history    # every value, current marked
@@ -257,6 +258,80 @@ outranks its own correction when relevance genuinely separates them.
 chronologically instead — useful for "what's the latest on X". Start
 with `doctor` if anything misbehaves — it reports whether Ollama is reachable,
 what was detected, how much is indexed, and flags misconfigured docs roots.
+
+### Leads: where to look, not what it says
+
+An excerpt handed to an agent tends to be taken as fact. `leads` gives it
+pointers instead, so it picks what matters and opens the source itself:
+
+```console
+$ agent-history leads "deploy box address"
+AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. Open a session with its command and read it before relying on it. 'user' means the user's side of a chat, which can include pasted or agent-written text.
+
+1. 2026-06-14 (3 weeks ago)  user (claude-code)  @laptop  /home/me/repos/example
+   the deploy box moved, use the new address from the provider mail
+   flags: possibly superseded by lead 2 (2026-07-01); different project
+   agent-history show 5d2c… --around 2026-06-14T22:03:11.120Z
+```
+
+Leads read only the index and the facts that the same caller can already
+search, and never show text of a hit that a search by that caller could not
+show: a lead can show any 80 characters that a search result would show, and no
+more of the hit than that. On a local index they also read neighbouring rows of
+the same message and session, to mask better and to print a command that opens
+the hit. The 80 characters get the standard redaction, and secrets in a few
+explicit forms (`password: …`, `--password …`, `PIN: …`, `scheme://:…@host`,
+`Authorization: …`) are masked too. Everything else in a lead is checked for
+its shape or not printed.
+
+- One lead per session, 5 by default (`-k`, at most 10). Up to half the places
+  are held for what the user said; those come first, then agents, each in
+  relevance order.
+- The snippet is one line and the only text from the hit. It reads `(snippet
+  withheld)` when it may start inside a secret whose label is not in view.
+- Flags name another lead, session or fact, not its content. A newer statement
+  that no lead's command opens is named by session and time.
+- `user` means the user's side of the chat, pasted text included.
+- The command opens the hit, or a `note:` line says that it may not and
+  suggests a `--limit` to try. There is no command when the stored session,
+  timestamp or tenant is malformed. A project, machine or agent that does not look like one
+  reads `unknown`.
+- Matching curated [facts](#what-was-true-when-the-time-axis) in force are
+  shown above the leads, the value cut to the same 80 characters. For a name
+  like `password`, `token` or `access` only the command that reads the value is
+  shown. A subject or predicate of more than 40 characters, or one that would
+  need masking, reads `(name withheld)`.
+- `--cwd PATH` (default: the current directory) decides which scoped facts
+  apply and which leads are flagged "different project". Unlike in `search`, it
+  does not filter the leads.
+- Subagent transcripts are left out unless `--subagents include`, and so are
+  messages one T3 Code agent sent another. Memory files, docs and command
+  output are left out too, as far as the index can tell.
+- `--json` prints `header`, `facts` and `leads` with the same content.
+
+Known limits, most of them because search results do not say where in a
+message a chunk sits:
+
+- A password that is an ordinary word, or has no label in view, is shown, as
+  it is by `search`.
+- Codex subagent briefs, and prompts an agent wrote that the transcript files
+  under the user, count as `user`. A tool result nested in a Hermes message
+  counts as `agent`.
+- From a hub, the middle of a long command output can pass for a message.
+- A user message that contains a closing command-output tag without its opening
+  tag, or that begins with a harness marker (a `Heartbeat check:` line, an
+  `# AGENTS.md` dump), is taken for tool or harness text and is not a lead.
+  `search` still finds it.
+- From a hub, a hit at the very end of a message of more than about 26,000
+  characters can be missing from what the command prints, without a note; so
+  can one among many messages with the same timestamp.
+- A hub sends its three best facts of any scope, so one that applies here can
+  be missing.
+- A hub or shipper of version 0.21.1 or older skips the text output when it
+  turns up in a transcript, but not the `--json` form.
+
+It asks the same indexes as `search`, and a hub needs no upgrade for it. The
+command printed for a hub hit names the hub or tenant it must be read from.
 
 ### Coverage: what never made it into the index
 
@@ -957,6 +1032,7 @@ the optional extra: `uv tool install 'agent-history[mcp]'`.
 | Tool | Scope | What it does |
 |---|---|---|
 | `history_recall` | read | `query`, `k` (default 8, max 20), optional `agent` / `surface`, `cwd`, `machine`, `mode` (`hybrid`/`text`/`vector`), `sort`. Ranked hits: timestamp, agent, machine, project, session, role, score, a 700-character excerpt. Same `search_rows` as the CLI. |
+| `history_leads` | read | `query`, `k` (default 5, max 10), optional `cwd`, `subagents`. [Pointers](#leads-where-to-look-not-what-it-says) to sessions worth opening, no excerpts. Same `build` as `leads`. |
 | `history_show` | read | `session` (from a hit), optional `around` (timestamp) and `limit` (default 20, max 50). The conversation, oldest first, 1500 characters per message. Same `rows_for` as `show`. |
 | `history_record` | write | `title`, `summary`, `decisions[]`, `findings[]`, `links[]`, `chat_url`, `project`. Saves a chat record and returns its id. |
 | `history_fact` | write | `subject`, `predicate`, `value` (or `retire: true`), optional `since`, `source`, `scope`. Records a [fact](#what-was-true-when-the-time-axis), redacted, into the tenant's facts inbox; stored on the hub's next indexing run. |

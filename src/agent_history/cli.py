@@ -4,14 +4,15 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import sys
 
 from . import (__version__, adapters, config, coverage, embed, index, inject,
-               recent, scrub, search, ship, show, store, sync, timeaxis, trigger,
+               leads, recent, scrub, search, ship, show, store, sync, timeaxis, trigger,
                viewer)
 
 COMMANDS = {"index", "reindex", "reembed", "search", "sources", "doctor",
-            "datadir", "trigger", "show", "sessions", "serve", "inject", "docs",
+            "datadir", "trigger", "show", "leads", "sessions", "serve", "inject", "docs",
             "purge", "strict", "scrub", "relabel", "ship", "ship-jobs", "confirm-indexed",
             "boat-export",
             "serve-ssh", "mcp", "import", "notes", "sync", "notify", "fact", "eval",
@@ -265,6 +266,22 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_where(ctx)
     ctx.add_argument("--json", action="store_true", dest="as_json")
 
+    lds = sub.add_parser(
+        "leads", help="pointers to the past sessions worth opening for a query: "
+                      "date, speaker, project, a short snippet and the command "
+                      "that opens each; never passage text")
+    lds.add_argument("query", nargs="+")
+    lds.add_argument("-k", type=_positive, default=leads.DEFAULT_K,
+                     help=f"leads to return (default {leads.DEFAULT_K}, "
+                          f"max {leads.MAX_K})")
+    lds.add_argument("--cwd", metavar="PATH",
+                     help="the project you are in: its facts apply, and leads from "
+                          "another one are flagged, not dropped (default: the "
+                          "current directory)")
+    lds.add_argument("--subagents", choices=leads.SUBAGENT_MODES, default="exclude",
+                     help="subagent transcripts: exclude (default) or include")
+    lds.add_argument("--json", action="store_true", dest="as_json")
+
     sess = sub.add_parser(
         "sessions", help="list the most recently active sessions")
     sess.add_argument("-n", "--limit", type=int, default=20,
@@ -499,6 +516,14 @@ def _add_filters(parser: argparse.ArgumentParser) -> None:
                              "prompts, acknowledgements)")
     parser.add_argument("--per-session", type=_positive, metavar="N",
                         help="at most N hits from any one conversation")
+
+
+def _project_dir(path: str | None) -> str | None:
+    """``path`` made absolute, or the current directory when it is None."""
+    try:
+        return os.path.abspath(os.path.expanduser(path or "."))
+    except OSError:  # the current directory was deleted
+        return path
 
 
 def _positive(value: str) -> int:
@@ -1100,6 +1125,10 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             return show.run(args.target, around=args.around,
                             limit=args.limit, as_json=args.as_json,
                             where=args.where, tenant=args.tenant)
+        if args.command == "leads":
+            return leads.run(" ".join(args.query), k=args.k,
+                             cwd=_project_dir(args.cwd),
+                             subagents=args.subagents, as_json=args.as_json)
         if args.command == "ship":
             return ship.run(dry_run=args.dry_run, backfill=args.backfill,
                             migrate_only=args.migrate)

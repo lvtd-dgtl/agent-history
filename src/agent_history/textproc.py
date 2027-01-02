@@ -1,6 +1,7 @@
 """Text normalisation shared by adapters and the indexer."""
 from __future__ import annotations
 
+import json
 import re
 
 MIN_CHARS = 20
@@ -14,12 +15,44 @@ CHUNK_OVERLAP = 200
 # of these markers, at a single choke point covering every adapter.
 INJECTION_MARKERS = (
     "Possibly relevant excerpts from past agent sessions",  # local inject.py
-    "AUTO-RECALLED CONTEXT",                                # fleet injectors
+    "AUTO-RECALLED CONTEXT",                                # fleet injectors, leads.py
 )
 
 
+# The first line of `agent-history leads` and the first field of its JSON. It
+# starts with a marker every released indexer and shipper already skips, so
+# the loop guard holds for the text form on a hub that has not been upgraded.
+LEADS_HEADER = (
+    "AUTO-RECALLED CONTEXT (agent-history leads): pointers, not facts. "
+    "Open a session with its command and read it before relying on it. "
+    "'user' means the user's side of a chat, which can include pasted or "
+    "agent-written text."
+)
+_LEADS_JSON = re.compile(r'\s*\{\s*"header":\s*"' + re.escape(LEADS_HEADER) + '"')
+
+
 def is_injection(text: str) -> bool:
-    return text.lstrip().startswith(INJECTION_MARKERS)
+    return text.lstrip().startswith(INJECTION_MARKERS) or is_leads_json(text)
+
+
+def is_leads_json(text: str) -> bool:
+    """Whether ``text`` is the output of `leads --json` or the history_leads
+    tool, and nothing else. What this matches never reaches the index, so a
+    message that only quotes the header, or adds a word to it or to the
+    output, is not a match."""
+    if not opens_leads_json(text):
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    return (set(data) == {"header", "facts", "leads"}
+            and isinstance(data["facts"], list) and isinstance(data["leads"], list))
+
+
+def opens_leads_json(text: str) -> bool:
+    return bool(_LEADS_JSON.match(text))
+
 
 # Long base64-ish runs are embedded payloads (images, archives, keys). Embedding
 # them wastes time and produces vectors that match nothing meaningful.

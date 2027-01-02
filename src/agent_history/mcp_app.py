@@ -12,14 +12,17 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from . import __version__
+from .leads import DEFAULT_K as DEFAULT_LEADS
 from .mcp_auth import Identity
 from .mcp_server import (DEFAULT_K, DEFAULT_SHOW_LIMIT, Gate, ToolFailure,
-                         _dump, fact, fact_get, note, recall, record, show_session)
+                         _dump, fact, fact_get, leads, note, recall, record,
+                         show_session)
 
 INSTRUCTIONS = (
     "Search and add to the user's history of AI conversations (Claude Code, "
     "claude.ai, other agents, every machine). Use history_recall when past "
-    "context would help, history_show to read around a hit, and history_record "
+    "context would help, history_leads for just a short list of sessions worth "
+    "opening, history_show to read around a hit, and history_record "
     "to save decisions, findings and links at milestones and when a chat wraps "
     "up. history_note adds a session note (a summary with a link to its "
     "source), kept apart from transcripts. Records and notes are append-only "
@@ -100,6 +103,36 @@ def build_server(gate: Gate) -> MCPServer:
                    since=since, until=until, recency=recency, role=role,
                    exclude_agent=exclude_agent, subagents=subagents,
                    min_chars=min_chars, per_session=per_session)
+
+    @server.tool(
+        name="history_leads",
+        description=(
+            "Up to 10 pointers to the past sessions worth opening for a query "
+            "(default 5), one per session, user statements first. Pointers, "
+            "not facts: a lead has date, age, speaker, agent, machine, "
+            "project, a snippet of at most 80 characters (or \"(snippet "
+            "withheld)\" when it may hold a secret) and flags, never the "
+            "passage. speaker user means the user's side of the chat, which "
+            "can include pasted or agent-written text. Read the session "
+            "before relying on it: show is a CLI command, `agent-history show "
+            "<session> --around <timestamp>`, whose values are also "
+            "history_show's session, around and limit; null when the stored "
+            "session or timestamp is malformed. note says when the hit may be "
+            "out of view there. facts: curated values in force for the query. "
+            "flags.superseded names the newer lead (1-based), fact, or session "
+            "(ref) and time (around) that may replace it; "
+            "flags.other_project is set when cwd is "
+            "given and the lead is from elsewhere. cwd: your project "
+            "directory (decides which facts apply and that flag, does not "
+            "narrow the leads). subagents: exclude (default) or include."),
+        annotations=ToolAnnotations(title="Leads into history", read_only_hint=True,
+                                    open_world_hint=False),
+        structured_output=False,
+    )
+    def history_leads(query: str, ctx: Context, k: int = DEFAULT_LEADS,
+                      cwd: str | None = None,
+                      subagents: Literal["exclude", "include"] = "exclude") -> str:
+        return run("history_leads", ctx, leads, query, k=k, cwd=cwd, subagents=subagents)
 
     @server.tool(
         name="history_show",
