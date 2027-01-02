@@ -72,12 +72,12 @@ class ClaudeCodeAdapter:
         # be dropped from a fork, since only then is the text kept elsewhere.
         known = self._parents = _KnownParents(files)
         for path in files:
-            yield Source(str(path), (path,),
-                         partial(self._read_transcript, path, known),
+            yield Source(str(path),
+                         partial(self._read_transcript, path, known), path,
                          resume=partial(self._resume, path, known, live),
                          intact=partial(_parents_known, known))
         for path in self._memory_files():
-            yield Source(str(path), (path,), partial(self._memory_record, path))
+            yield Source(str(path), partial(self._memory_record, path), path)
 
     # ------------------------------------------------------------------ files
 

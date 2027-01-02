@@ -52,11 +52,9 @@ class OpenClawAdapter:
     def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for path in self._session_files(root):
-                yield Source(str(path), (path,),
-                             partial(self._read_transcript, path))
+                yield Source(str(path), partial(self._read_transcript, path), path)
             for path in self._workspace_markdown(root):
-                yield Source(str(path), (path,),
-                             partial(self._read_markdown, path))
+                yield Source(str(path), partial(self._read_markdown, path), path)
 
     # ------------------------------------------------------------------ files
 

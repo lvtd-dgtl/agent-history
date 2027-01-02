@@ -21,7 +21,7 @@ from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record, Source, Unreadable, _sqlite, read_all
+from . import Record, Source, Unreadable, read_all
 
 AGENT = "opencode"
 
@@ -40,7 +40,7 @@ class OpenCodeAdapter:
 
     def sources(self) -> Iterator[Source]:
         for path in self.roots():
-            yield _sqlite.source(path, partial(self._read_db, path))
+            yield Source(str(path), partial(self._read_db, path))
 
     def _read_db(self, path: Path) -> Iterator[Record]:
         try:

@@ -98,6 +98,10 @@ class Unreadable(Exception):
     Whatever was yielded before it is good; the source must be tried again."""
 
 
+class Deferred(Unreadable):
+    """Read to the end, but a message that may still be growing was left out."""
+
+
 @dataclass(frozen=True)
 class Source:
     """One independently readable piece of an adapter's history.
@@ -108,15 +112,16 @@ class Source:
 
     # Names the source within its adapter, for a saved read position.
     key: str
-    # The files whose stat shows whether the source changed. The first one is
-    # the source itself; the others may be absent (a database's -wal).
-    files: tuple[Path, ...]
     # Every record. Raises Unreadable instead of ending early.
     read: Callable[[], Iterable[Record]]
+    # The file whose stat shows a change. None when none can, so the source is
+    # always read: a database commits to a -wal (beside the file a symlink
+    # points to) that readers may see only later.
+    file: Path | None = None
     # Append-only sources only: the records past a saved position (None: from
     # the start) and the new position, which must survive a JSON round trip.
     resume: Callable[[dict | None], tuple[list[Record], dict]] | None = None
-    # False when the records also depend on something outside ``files`` that
+    # False when the records also depend on something outside ``file`` that
     # has changed since the position was saved.
     intact: Callable[[dict | None], bool] | None = None
 

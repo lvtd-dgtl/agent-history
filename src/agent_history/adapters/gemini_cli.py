@@ -48,7 +48,7 @@ class GeminiCliAdapter:
     def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for chat in sorted(root.glob("*/chats/*.jsonl")):
-                yield Source(str(chat), (chat,), partial(self._read_chat, chat))
+                yield Source(str(chat), partial(self._read_chat, chat), chat)
 
     def _read_chat(self, path: Path) -> Iterator[Record]:
         cwd = _project_root(path.parent.parent)

@@ -62,7 +62,7 @@ class DocsAdapter:
         # still read, and its old chunks must still be refreshed away.
         self.scanned: set[str] = set()
         for source in self.sources():
-            self.scanned.add(str(source.files[0]))
+            self.scanned.add(str(source.file))
             yield from read_all([source])
 
     def sources(self) -> Iterator[Source]:
@@ -70,8 +70,8 @@ class DocsAdapter:
             for path in _eligible_files(root):
                 # The root is part of a record's identity (its session id is
                 # the path below it), so it is part of the key.
-                yield Source(f"{root}|{path}", (path,),
-                             partial(self._read_doc, root, path))
+                yield Source(f"{root}|{path}", partial(self._read_doc, root, path),
+                             path)
 
     def watch_files(self) -> Iterator[Path]:
         """Files whose mtimes decide `trigger --if-changed`.

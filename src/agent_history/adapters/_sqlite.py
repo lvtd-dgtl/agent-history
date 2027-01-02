@@ -14,10 +14,7 @@ import sqlite3
 import tempfile
 import urllib.parse
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
-
-from .. import config
-from . import Record, Source
+from typing import Iterator
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -54,22 +51,6 @@ def open_readonly(path: Path) -> Iterator[sqlite3.Connection | None]:
             yield db
         finally:
             db.close()
-
-
-def source(path: Path, read: Callable[[], Iterable[Record]]) -> Source:
-    """The database at ``path`` as a `Source`.
-
-    A commit shows in the database file, or until a checkpoint in the -wal (or
-    rollback journal) beside it. A Windows drive may not show the new write
-    time while the writer keeps the file open, and a -wal that is being reused
-    does not grow, so there a database is always read."""
-    files = tuple(path.with_name(path.name + n) for n in ("", "-wal", "-journal"))
-    return Source(str(path), files, read,
-                  intact=lambda _position: _stat_shows_commits(path))
-
-
-def _stat_shows_commits(path: Path) -> bool:
-    return not (config.WINDOWS or path.resolve().is_relative_to("/mnt"))
 
 
 SNAPSHOT_TRIES = 4

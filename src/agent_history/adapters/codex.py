@@ -69,7 +69,7 @@ class CodexAdapter:
 
     def sources(self) -> Iterator[Source]:
         for path in self._rollout_files():
-            yield Source(str(path), (path,), partial(self._read_rollout, path))
+            yield Source(str(path), partial(self._read_rollout, path), path)
 
     def _rollout_files(self) -> list[Path]:
         files: list[Path] = []

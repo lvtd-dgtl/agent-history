@@ -8,6 +8,7 @@ existing installs keep working across the rename.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import socket
@@ -166,6 +167,16 @@ def load_env_file() -> None:
 def ship_state_path() -> Path:
     """What `ship` has already sent (hashes, backfill watermark)."""
     return data_home() / "ship.db"
+
+
+def ship_full_hours() -> float:
+    """How old the last full read may get before `ship` does another
+    ($AGENT_HISTORY_SHIP_FULL_HOURS, default 24; 0 turns it off)."""
+    try:
+        hours = float(_env("AGENT_HISTORY_SHIP_FULL_HOURS", "") or 24)
+    except ValueError:
+        return 24.0
+    return max(0.0, hours) if math.isfinite(hours) else 24.0
 
 
 def outbox_dir() -> Path:

@@ -30,7 +30,7 @@ from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record, Source, Unreadable, read_all
+from . import Deferred, Record, Source, Unreadable, read_all
 
 AGENT = "grok"
 
@@ -39,8 +39,6 @@ _ROLES = {"user_message_chunk": "user", "agent_message_chunk": "assistant"}
 
 class GrokAdapter:
     name = AGENT
-    # A file younger than this may still hold back a message, so a reader that
-    # skips unchanged files must not call it finished yet.
     settle_seconds = 30.0
 
     def roots(self) -> list[Path]:
@@ -55,8 +53,8 @@ class GrokAdapter:
     def sources(self) -> Iterator[Source]:
         for root in self.roots():
             for updates in sorted(root.glob("*/*/updates.jsonl")):
-                yield Source(str(updates), (updates,),
-                             partial(self._read_session, updates))
+                yield Source(str(updates), partial(self._read_session, updates),
+                             updates)
 
     def _read_session(self, updates: Path) -> Iterator[Record]:
         session_dir = updates.parent
@@ -110,6 +108,8 @@ class GrokAdapter:
         if ((now.st_size, now.st_mtime_ns) == (began.st_size, began.st_mtime_ns)
                 and time.time() - now.st_mtime >= self.settle_seconds):
             yield from flush()
+        elif any(flush()):
+            raise Deferred(str(updates))    # said here, where it was decided
 
 
 def _text(content) -> str:

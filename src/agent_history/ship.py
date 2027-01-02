@@ -20,14 +20,15 @@ nothing twice:
 The hub dedups by content, so even a crash between the steps costs only a
 repeated upload, never a lost or doubled record.
 
-A run reads only what changed. Each source (a transcript, a document, a
-database) gets a row in ``ship_sources`` once its records are safely queued:
-what its files looked like to ``stat``, and for an append-only transcript how
-far it was read. An unchanged source is skipped; a grown transcript is read
-from that offset, once a hash shows the bytes before it are the same ones.
-The rows only ever save work: dropping them (``ship --full``, or any new
-version, whose readers may see more) costs a re-read that the record hashes
-turn into nothing new. They are not `sync`'s ``files`` rows, which also exist
+A run reads only what changed. Each source file (a transcript, a document)
+gets a row in ``ship_sources`` once its records are safely queued: what it
+looked like to ``stat``, and for a Claude Code transcript how far it was read.
+An unchanged file is skipped; a grown Claude Code transcript is read from that
+offset, once a hash shows the bytes before it are the same ones; any other
+changed file, and every database, is read whole. The rows only ever save work:
+dropping them (``ship --full``, a new version, or once a day, since a stat
+cannot show every change) costs a re-read that the record hashes turn into
+nothing new. They are not `sync`'s ``files`` rows, which also exist
 for a transcript that was indexed but not shipped.
 
 Each record also carries its session's uid and any link aliases
@@ -39,6 +40,7 @@ shippers without them, and an older hub ignores them.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -52,11 +54,13 @@ import urllib.parse
 import uuid
 from collections import Counter
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Iterator, TypeVar
 
 from . import (__version__, adapters, config, redact, sessions, stitch, store,
                textproc)
 from .adapters import clean_agent_id, clean_agent_type, clean_session_ref
+
+T = TypeVar("T")
 
 BATCH_LINES = 2000
 FORMAT = 1
@@ -200,16 +204,47 @@ class State:
             "offset=excluded.offset, bridges=excluded.bridges",
             (path, size, mtime_ns, offset, json.dumps(bridges)))
 
-    def sources(self, full: bool = False) -> dict[str, tuple[str, dict | None]]:
-        """``(stat, position)`` per source already read, by key.
+    def begin_read(self, full: bool = False,
+                   ) -> tuple[dict[str, tuple[str, dict | None]], str | None]:
+        """``(stat, position)`` per source already read, by key, and why this
+        run is a full read, if it is.
 
-        Empty, and forgotten when writable, on a ``full`` run or when another
-        version wrote the rows: its readers may have missed something."""
-        if full or self.get("ship_sources_version", "") != __version__:
-            if self.writable:
-                self.db.execute("DELETE FROM ship_sources")
-                self.set("ship_sources_version", __version__)   # commits both
-            return {}
+        A full read forgets the rows and makes them anew. One that was cut
+        short goes on from its rows. It is due on request, when another
+        version wrote the rows (its readers may have missed something), and
+        when the last one is old: no stat shows every change."""
+        now = time.time()
+        hours = config.ship_full_hours()
+        why = None
+        if full:
+            why = "--full"
+        elif self.get("ship_sources_version", "") != __version__:
+            why = f"first run of {__version__}"
+        elif float(self.get("full_read_started")):
+            return self._source_rows(), "going on with one that was cut short"
+        elif hours and abs(now - float(self.get("full_read_at"))) >= hours * 3600:
+            why = f"the last one is over {hours:g} h old"
+        if why is None:
+            return self._source_rows(), None
+        if self.writable:
+            self.db.execute("DELETE FROM ship_sources")
+            self.db.executemany(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                [("ship_sources_version", __version__),
+                 ("full_read_started", repr(now))])
+            self.db.commit()
+        return {}, why
+
+    def finish_read(self) -> None:
+        """Every source has been looked at: a full read, if this was one, is
+        complete, and as old as its start."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta(key, value) SELECT 'full_read_at', value "
+            "FROM meta WHERE key = 'full_read_started'")
+        self.db.execute("DELETE FROM meta WHERE key = 'full_read_started'")
+        self.db.commit()
+
+    def _source_rows(self) -> dict[str, tuple[str, dict | None]]:
         return {key: (stat, json.loads(position)) for key, stat, position in
                 self.db.execute("SELECT key, stat, position FROM ship_sources")}
 
@@ -364,6 +399,21 @@ def _redact_values(value, counter: Counter):
     return value
 
 
+def _migratable(adapter) -> Iterator[adapters.Record]:
+    """Records whose hash can be looked up; `_collect` names what cannot be
+    read, and a record missed here costs at most a repeated upload."""
+    try:
+        for source in _sources(adapter):
+            try:
+                for record in _guard(source.read):
+                    if not textproc.is_injection(record.text) and _sendable(record):
+                        yield record
+            except adapters.Unreadable:
+                continue
+    except adapters.Unreadable:
+        return
+
+
 def migrate_portable(state: State) -> int:
     """One-time upgrade of ``ship.db``: alias every record already shipped (or
     queued) under its path-independent hash.
@@ -382,9 +432,7 @@ def migrate_portable(state: State) -> int:
     for adapter in adapters.available_adapters():
         if adapter.name == "inbox":
             continue
-        for record in adapter.records():
-            if textproc.is_injection(record.text):
-                continue
+        for record in _migratable(adapter):
             text, _found = redact.redact(record.text)
             args = (record.agent, record.origin, record.session_id,
                     record.timestamp, record.role, text)
@@ -552,9 +600,56 @@ def deliver(state: State, outbox: Path, dest: str | None,
     return ok, done, remaining
 
 
-def _add_records(batches: Batches, records: Iterable[adapters.Record]) -> None:
+def _warn(what: str, exc: BaseException, then: str) -> None:
+    """Name a source that could not be read, without quoting what is in it."""
+    cause = exc.__cause__ or exc
+    detail = type(cause).__name__
+    if isinstance(cause, OSError) and cause.strerror:
+        detail += f": {cause.strerror}"
+    print(f"ship: could not read {what} ({detail}); {then}", file=sys.stderr)
+
+
+def _guard(items: Callable[[], Iterable[T]]) -> Iterator[T]:
+    """Items from an adapter, with whatever goes wrong there as Unreadable.
+
+    Only the adapter's own errors: one raised by the code using the items
+    never passes through here, so a failed write still stops the run."""
+    try:
+        yield from items()
+    except adapters.Unreadable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any bad source, never the run
+        raise adapters.Unreadable(str(exc)) from exc
+
+
+def _sources(adapter) -> Iterator[adapters.Source]:
+    if hasattr(adapter, "sources"):
+        return _guard(adapter.sources)
+    return iter([adapters.Source("", adapter.records)])
+
+
+def _sendable(record: adapters.Record) -> bool:
+    """False for a record that can be neither hashed nor written, and must not
+    take its batch down with it: a session id that is not text, or a lone
+    surrogate (transcripts can hold them, and a file name that is not UTF-8
+    turns into them)."""
+    if not isinstance(record.session_id, str):
+        return False
+    try:
+        json.dumps(dataclasses.astuple(record), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _add_records(batches: Batches, records: Iterable[adapters.Record]) -> int:
+    """Queue ``records``; returns how many cannot be sent."""
+    bad = 0
     for record in records:
         if textproc.is_injection(record.text):
+            continue
+        if not _sendable(record):
+            bad += 1
             continue
         batches.add(agent=record.agent, origin=record.origin,
                     session_id=record.session_id, cwd=record.cwd,
@@ -562,37 +657,60 @@ def _add_records(batches: Batches, records: Iterable[adapters.Record]) -> None:
                     text=record.text, aliases=record.aliases,
                     agent_id=record.agent_id, agent_type=record.agent_type,
                     sidechain=record.sidechain, fork_of=record.fork_of)
+    return bad
 
 
-def _look(files: tuple[Path, ...]) -> tuple[str, float] | None:
-    """What ``files`` look like to stat, and when one last changed; None when
-    the first of them cannot be seen.
+def _look(path: Path) -> tuple[str, float] | None:
+    """What ``path`` looks like to stat and when it last changed, or None.
 
     ctime and inode catch what size and mtime miss: a rewrite that puts the
     old mtime back, and a different file moved into place."""
-    seen: list[list[int] | None] = []
-    newest = 0
-    for path in files:
-        try:
-            st = path.stat()
-        except FileNotFoundError:
-            seen.append(None)
-            continue
-        except OSError:
-            return None
-        seen.append([st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino])
-        newest = max(newest, st.st_mtime_ns, st.st_ctime_ns)
-    if seen[0] is None:
+    try:
+        st = path.stat()
+    except OSError:
         return None
-    return json.dumps(seen), newest / 1e9
+    return (json.dumps([st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]),
+            max(st.st_mtime_ns, st.st_ctime_ns) / 1e9)
+
+
+def _unchanged(source: adapters.Source, look: tuple[str, float] | None,
+               stat: str, position: dict | None) -> bool:
+    if not look or look[0] != stat:
+        return False
+    try:
+        return source.intact is None or source.intact(position)
+    except Exception:  # noqa: BLE001 - then reading it decides
+        return False
+
+
+def _read_source(batches: Batches, source: adapters.Source, name: str,
+                 position: dict | None) -> tuple[dict | None, int]:
+    """Queue a source's records past ``position``; returns the new position
+    and how many records cannot be sent. Raises Unreadable."""
+    if not source.resume:
+        return None, _add_records(batches, _guard(source.read))
+    if position:
+        try:
+            records, after = source.resume(position)
+        except adapters.Unreadable:
+            pass
+        except Exception as exc:  # noqa: BLE001 - a bad position, perhaps
+            _warn(name, exc, "reading it from the start")
+        else:
+            return after, _add_records(batches, records)
+    records, after = next(_guard(lambda: [source.resume(None)]))
+    return after, _add_records(batches, records)
 
 
 def _collect(batches: Batches, state: State, full: bool = False) -> None:
     """New records from every local adapter, reading only changed sources.
 
     The inbox is excluded: a hub's own queue is other machines' history, not
-    this one's to re-ship."""
-    known = state.sources(full)
+    this one's to re-ship. A source that cannot be read is named and left for
+    the next run; it never stops the others or the upload."""
+    known, why = state.begin_read(full)
+    if why:
+        print(f"ship: full read of all history ({why})")
     done: list[tuple[str, str, dict | None]] = []
     saved_at = time.monotonic()
 
@@ -603,42 +721,47 @@ def _collect(batches: Batches, state: State, full: bool = False) -> None:
         done.clear()
         saved_at = time.monotonic()
 
+    def collect(name: str, source: adapters.Source) -> None:
+        # A file name that is not UTF-8 cannot be a SQLite value as it is.
+        key = f"{name}:{source.key}".encode("utf-8", "backslashreplace").decode()
+        before = known.get(key)
+        stat, position = before or ("", None)
+        # Clock, then stat, then read: a change during the read leaves a stat
+        # that no longer matches, so the next run looks again.
+        now = time.time()
+        look = _look(source.file) if source.file else None
+        if _unchanged(source, look, stat, position):
+            return
+        after: tuple[str, dict | None] = ("", None)     # look again next time
+        try:
+            reached, bad = _read_source(batches, source, key, position)
+            if bad:
+                print(f"ship: {bad} record(s) in {key} are malformed and "
+                      "cannot be sent", file=sys.stderr)
+                after = ("", position)
+            else:
+                settled = look is not None and now - look[1] >= SETTLE_SECONDS
+                after = (look[0] if settled else "", reached)
+        except adapters.Deferred:
+            pass
+        except adapters.Unreadable as exc:
+            _warn(key, exc, "will try again next run")
+        if source.file and after != before and not batches.dry_run:
+            done.append((key, *after))
+            if time.monotonic() - saved_at >= CHECKPOINT_SECONDS:
+                checkpoint()
+
     for adapter in adapters.available_adapters():
         if adapter.name == "inbox":
             continue
-        if not hasattr(adapter, "sources"):
-            _add_records(batches, adapter.records())
-            continue
-        settle = max(SETTLE_SECONDS, getattr(adapter, "settle_seconds", 0.0))
-        for source in adapter.sources():
-            # A file name that is not UTF-8 cannot be a SQLite value as it is.
-            key = f"{adapter.name}:{source.key}".encode(
-                "utf-8", "backslashreplace").decode()
-            before = known.get(key)
-            stat, position = before or ("", None)
-            # Clock, then stat, then read: a change during the read leaves a
-            # stat that no longer matches, so the next run looks again.
-            now = time.time()
-            look = _look(source.files)
-            if (look and look[0] == stat
-                    and (source.intact is None or source.intact(position))):
-                continue
-            try:
-                if source.resume:
-                    records, position = source.resume(position)
-                else:
-                    records = source.read()
-                _add_records(batches, records)
-            except adapters.Unreadable:
-                continue
-            settled = look is not None and now - look[1] >= settle
-            after = (look[0] if settled else "", position)
-            if after != before and not batches.dry_run:
-                done.append((key, *after))
-                if time.monotonic() - saved_at >= CHECKPOINT_SECONDS:
-                    checkpoint()
+        try:
+            for source in _sources(adapter):
+                collect(adapter.name, source)
+        except adapters.Unreadable as exc:
+            _warn(f"all of {adapter.name}", exc, "will try again next run")
     if not batches.dry_run:
         checkpoint()
+        state.finish_read()
 
 
 def _fork_parent_sid(db, uid: str | None) -> str | None:
