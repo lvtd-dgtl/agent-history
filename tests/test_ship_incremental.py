@@ -5,6 +5,7 @@ moment ago count as quiet and may be skipped. The ones about fresh files do not.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import pathlib
@@ -23,6 +24,7 @@ import test_adapter_openclaw as oc
 import test_adapter_t3code as t3
 from agent_history import adapters, cli, config, index, ship, store, sync
 from agent_history.adapters.claude_code import ClaudeCodeAdapter
+from agent_history.adapters.codex import CodexAdapter
 from agent_history.adapters.hermes import HermesAdapter
 from conftest import msg
 from test_adapter_opencode import opencode_db  # noqa: F401 - fixture
@@ -62,7 +64,7 @@ def settled(monkeypatch):
 def reads(monkeypatch):
     """Keys of the sources read, across runs; clear it between them."""
     seen: list[str] = []
-    real = adapters.available_adapters
+    real = adapters.all_adapters
 
     class Spy:
         def __init__(self, adapter):
@@ -72,7 +74,6 @@ def reads(monkeypatch):
             return getattr(self.adapter, name)
 
         def sources(self):
-            import dataclasses
             for s in self.adapter.sources():
                 def read(s=s):
                     seen.append(s.key)
@@ -84,7 +85,7 @@ def reads(monkeypatch):
                 yield dataclasses.replace(
                     s, read=read, resume=resume if s.resume else None)
 
-    monkeypatch.setattr(adapters, "available_adapters",
+    monkeypatch.setattr(adapters, "all_adapters",
                         lambda: [Spy(a) for a in real()])
     return seen
 
@@ -115,6 +116,27 @@ def rows():
                 db.execute("SELECT key, stat, position FROM ship_sources")}
     finally:
         db.close()
+
+
+def state_sql(sql, *args):
+    """Change ship.db by hand; returns the rows, if any."""
+    db = sqlite3.connect(config.ship_state_path())
+    try:
+        with db:
+            return db.execute(sql, args).fetchall()
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def waiting(transcripts, hub, monkeypatch, capsys):
+    """One batch still in the outbox, from a run that could not upload."""
+    transcripts("p", "first", [turn(1)])
+    with monkeypatch.context() as m:
+        m.setattr(ship, "upload", lambda *a: False)
+        assert ship.run() == 1
+    assert shipped(hub) == []
+    capsys.readouterr()
 
 
 # ------------------------------------------------------- every kind of store
@@ -676,6 +698,30 @@ def test_a_read_that_fails_while_checking_the_earlier_bytes(
     assert texts(hub) == [TEXT % 1, TEXT % 2, TEXT % 9]
 
 
+@pytest.mark.parametrize("step", ["open", "read"])
+def test_a_resume_that_fails_once_becomes_a_whole_read_in_the_same_run(
+        transcripts, hub, settled, monkeypatch, capsys, step):
+    path = transcripts("p", "s", [turn(1)])
+    ship.run()
+    append(path, turn(2))
+    real, opened = pathlib.Path.open, []
+
+    def opens(self, *a, **k):
+        if self != path:
+            return real(self, *a, **k)
+        opened.append(1)
+        if len(opened) > 1:
+            return real(self, *a, **k)
+        if step == "open":
+            raise OSError(5, "Input/output error")
+        return Broken(real(self, *a, **k), 0)
+    monkeypatch.setattr(pathlib.Path, "open", opens)
+    assert ship.run() == 0
+    assert len(opened) == 2
+    assert texts(hub) == [TEXT % 1, TEXT % 2]
+    assert "will try again" not in capsys.readouterr().err
+
+
 def test_a_failed_write_still_stops_the_run(transcripts, hub, settled, monkeypatch):
     """Only the source's own errors are passed over."""
     transcripts("p", "s", [turn(1)])
@@ -697,6 +743,17 @@ def test_a_failed_write_still_stops_the_run(transcripts, hub, settled, monkeypat
     assert texts(hub) == [TEXT % 1]
 
 
+def test_a_failed_read_of_ship_db_still_stops_the_run(transcripts, hub, settled,
+                                                      monkeypatch):
+    transcripts("p", "s", [turn(1)])
+
+    def broken(self, digest):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+    monkeypatch.setattr(ship.State, "known", broken)
+    with pytest.raises(sqlite3.DatabaseError):
+        ship.run()
+
+
 def test_a_bridge_for_a_session_called_fork_does_not_break_the_tail(
         transcripts, hub, settled, capsys):
     path = transcripts("p", "s", [
@@ -715,14 +772,15 @@ def test_a_bridge_for_a_session_called_fork_does_not_break_the_tail(
     assert [r.text for r in records] == [TEXT % 3]
 
 
+@pytest.mark.parametrize("damage", [{"fork": "nonsense"}, {"bridges": []}, {"offset": "x"}])
 def test_a_position_that_cannot_be_used_means_a_read_from_the_start(
-        transcripts, hub, settled, capsys):
+        transcripts, hub, settled, capsys, damage):
     path = transcripts("p", "s", [turn(1)])
     ship.run()
     db = sqlite3.connect(config.ship_state_path())
     (position,), = db.execute("SELECT position FROM ship_sources")
     db.execute("UPDATE ship_sources SET position = ?",
-               (json.dumps({**json.loads(position), "fork": "nonsense"}),))
+               (json.dumps({**json.loads(position), **damage}),))
     db.commit()
     db.close()
     append(path, turn(2))
@@ -733,6 +791,49 @@ def test_a_position_that_cannot_be_used_means_a_read_from_the_start(
     assert capsys.readouterr().err == ""
 
 
+@pytest.mark.parametrize("position", [
+    "{", "", "5", "[]", "{}", '{"offset": 3}', "[" * 200_000, b'{"offset": "\xff"}'],
+    ids=["truncated", "empty", "number", "list", "no keys", "one key", "deep", "bytes"])
+@pytest.mark.parametrize("when", ["ordinary", "full read in progress", "daily read off"])
+def test_a_damaged_position_means_reading_that_source_whole(
+        transcripts, hub, settled, monkeypatch, reads, position, when):
+    path = transcripts("p", "bad", [turn(1)])
+    transcripts("p", "fine", [turn(2, session="fine")])
+    ship.run()
+    if when == "full read in progress":
+        state_sql("INSERT INTO meta SELECT 'full_read_started', value FROM meta "
+                  "WHERE key = 'full_read_at'")
+    elif when == "daily read off":
+        monkeypatch.setenv("AGENT_HISTORY_SHIP_FULL_HOURS", "0")
+    state_sql("UPDATE ship_sources SET position = CAST(? AS TEXT) WHERE key LIKE '%bad%'",
+              position)
+    look = ship._look(path)
+    path.write_text(path.read_text().replace(TEXT % 1, TEXT % 7))   # not at its end
+    real = ship._look
+    monkeypatch.setattr(ship, "_look", lambda p: look if p == path else real(p))
+    reads.clear()
+    assert ship.run() == 0
+    assert set(reads) == {str(path)}
+    assert texts(hub) == [TEXT % 1, TEXT % 2, TEXT % 7]
+    reads.clear()
+    assert ship.run() == 0
+    assert reads == []                              # and the row is good again
+
+
+@pytest.mark.parametrize("position", ["{", "5"])
+def test_a_damaged_row_of_a_file_read_whole_is_not_trusted(
+        isolated_env, hub, settled, reads, position):
+    path = isolated_env / "codex/rollout-a.jsonl"
+    path.parent.mkdir()
+    append(path, cx.meta(), cx.message("user", TEXT % 1))
+    ship.run()
+    state_sql("UPDATE ship_sources SET position = ?", position)
+    reads.clear()
+    ship.run()
+    ship.run()
+    assert reads == [str(path)]
+
+
 @pytest.mark.parametrize("bad", [
     msg("user", "half an emoji \ud83d in the text"),
     msg("user", "a fine text in a strange place", cwd="/work/\ud83d"),
@@ -740,18 +841,66 @@ def test_a_position_that_cannot_be_used_means_a_read_from_the_start(
     msg("user", "a fine text with a stranger id", session=["x"]),
 ], ids=["text", "cwd", "session number", "session list"])
 def test_a_malformed_record_stops_neither_the_run_nor_waiting_batches(
-        transcripts, hub, settled, monkeypatch, capsys, bad):
-    transcripts("p", "first", [turn(1)])
-    good = ship.upload
-    monkeypatch.setattr(ship, "upload", lambda *a: False)
-    ship.run()                                      # leaves a batch waiting
-    monkeypatch.setattr(ship, "upload", good)
+        transcripts, hub, settled, waiting, capsys, bad):
     path = transcripts("p", "bad", [bad])
     transcripts("p", "last", [turn(2, session="last")])
-    capsys.readouterr()
     assert ship.run() == 0
     assert texts(hub) == [TEXT % 1, TEXT % 2]
     assert path.name in capsys.readouterr().err
+
+
+def test_a_record_whose_text_is_not_text_is_only_counted(isolated_env):
+    state = ship.State.open(writable=True)
+    batches = ship.Batches(state, isolated_env, dry_run=False)
+    record = adapters.Record("x", "/o", "s", "", "", "user", TEXT % 1)
+    bad = dataclasses.replace(record, text=None)
+    assert ship._add_records(batches, [bad, record]) == 1
+    assert batches.new == 1
+    state.close()
+
+
+def test_a_deeply_nested_cwd_does_not_stop_the_run(transcripts, hub, settled, waiting):
+    deep = []
+    for _ in range(599):
+        deep = [deep]
+    transcripts("p", "deep", [turn(2, cwd=deep), turn(3)])
+    assert ship.run() == 0
+    assert texts(hub) == [TEXT % 1, TEXT % 2, TEXT % 3]     # JSON can carry it
+
+
+def test_a_binary_cwd_does_not_stop_the_run(wal_hermes, hub, settled, waiting, capsys):
+    wal_hermes.execute("INSERT INTO sessions (id, cwd) VALUES ('blob', x'ff00')")
+    wal_hermes.executemany(
+        "INSERT INTO messages (session_id, role, content, timestamp) "
+        "VALUES (?, 'user', ?, 1770000001.5)",
+        [("blob", "a row whose folder is binary"), ("h", "a good row after the bad one")])
+    wal_hermes.commit()
+    assert ship.run() == 0
+    assert texts(hub) == ["a good row after the bad one", TEXT % 1,
+                          "the original wording here"]
+    assert "1 record(s) in hermes:" in capsys.readouterr().err
+
+
+def test_a_bad_character_inside_a_redacted_value_does_not_matter(
+        transcripts, hub, settled, capsys):
+    """What is checked is what leaves, not what was read."""
+    transcripts("p", "s", [msg(
+        "user", "before it password=Zx9\ud83dQw8Er7Ty6 and after it")])
+    assert ship.run() == 0
+    assert texts(hub) == ["before it password=[REDACTED:assignment] and after it"]
+    assert capsys.readouterr().err == ""
+
+
+def test_an_adapter_that_cannot_look_for_its_files_stops_only_itself(
+        transcripts, hub, settled, waiting, monkeypatch, capsys):
+    def fails(self):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(CodexAdapter, "available", fails)
+    transcripts("p", "s", [turn(2)])
+    assert ship.run() == 0
+    assert texts(hub) == [TEXT % 1, TEXT % 2]
+    assert "could not read all of codex (OSError: Input/output error)" \
+        in capsys.readouterr().err
 
 
 # ---------------------------------------------------------- killed part-way
@@ -797,8 +946,6 @@ def test_a_killed_run_keeps_its_last_checkpoint(transcripts, hub, settled,
     for n in range(4):
         transcripts("p", f"s{n}", [turn(n, session=f"s{n}")])
     monkeypatch.setattr(ship, "CHECKPOINT_SECONDS", 0.0)
-    ship.run(migrate_only=True)     # reads everything once, on a new ship.db
-    reads.clear()
     real = ship._add_records
     with monkeypatch.context() as m:
         def die_on_third(batches, records):
@@ -847,6 +994,66 @@ def test_state_from_an_older_version_resends_nothing_and_misses_nothing(
     db.close()
     assert ship.run() == 0
     assert texts(hub) == [TEXT % 2]
+
+
+@pytest.fixture
+def old_keys(isolated_env, hub, settled):
+    """A Codex file whose two records were shipped under their old keys."""
+    path = isolated_env / "codex/rollout-old.jsonl"
+    path.parent.mkdir()
+    append(path, cx.meta(), cx.message("user", TEXT % 1), cx.message("user", TEXT % 2))
+    ship.run()
+    state_sql("DELETE FROM shipped")
+    state_sql("DELETE FROM meta WHERE key = 'portable_migrated'")
+    for rec in CodexAdapter().records():
+        state_sql("INSERT INTO shipped VALUES (?)", ship.record_hash(
+            rec.agent, rec.origin, rec.session_id, rec.timestamp, rec.role, rec.text))
+    for batch in hub.iterdir():
+        batch.unlink()
+    return path
+
+
+def migrated():
+    return state_sql("SELECT value FROM meta WHERE key = 'portable_migrated'") == [("1",)]
+
+
+@pytest.mark.parametrize("fault", ["read", "available"])
+def test_a_key_migration_that_could_not_read_everything_is_not_done(
+        old_keys, transcripts, hub, bad_disk, monkeypatch, capsys, fault):
+    with monkeypatch.context() as m:
+        if fault == "read":
+            bad_disk[old_keys] = 2                  # the second message fails
+        else:
+            def fails(self):
+                raise OSError(5, "Input/output error")
+            m.setattr(CodexAdapter, "available", fails)
+        assert cli.main(["ship", "--migrate-keys"]) == 1
+        err = capsys.readouterr().err
+        assert (str(old_keys) if fault == "read" else "all of codex") in err
+        assert "not complete" in err and not migrated()
+        transcripts("p", "s", [turn(9)])
+        assert ship.run() == 0                      # the rest ships meanwhile
+        assert texts(hub) == [TEXT % 9] and not migrated()
+    bad_disk.clear()
+    assert cli.main(["ship", "--migrate-keys"]) == 0
+    assert migrated()
+    old_keys.rename(old_keys.with_name("rollout-moved.jsonl"))
+    assert ship.run() == 0
+    assert texts(hub) == [TEXT % 9]                 # nothing was sent again
+
+
+def test_a_held_back_message_does_not_keep_the_key_migration_open(
+        old_keys, isolated_env, monkeypatch):
+    path = gk.write_session(isolated_env, GROK)
+    monkeypatch.setattr(time, "time", lambda: path.stat().st_mtime + 1)
+    assert ship.run(migrate_only=True) == 0
+    assert migrated()
+
+
+def test_a_new_ship_db_has_no_keys_to_migrate(transcripts, hub, settled, reads):
+    transcripts("p", "s", [turn(1)])
+    assert ship.run(migrate_only=True) == 0
+    assert migrated() and reads == []
 
 
 def test_a_new_version_reads_everything_once(transcripts, hub, settled, reads,
@@ -914,26 +1121,67 @@ def test_a_change_no_stat_shows_ships_within_a_day(transcripts, hub, clock,
     assert "full read" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("hours, due", [
-    ("0", False), ("2", True), ("100", False), ("", True), ("soon", True), ("nan", True)])
+@pytest.mark.parametrize("hours, later, due", [
+    ("0", 29, False), ("-3", 29, False), ("100", 29, False),
+    ("2", 1.9, False), ("2", 3, True), ("0.5", 0.6, True),
+    ("", 23, False), ("", 29, True), ("soon", 23, False), ("soon", 29, True),
+    ("nan", 23, False), ("nan", 29, True)])
 def test_the_interval_is_a_setting(transcripts, hub, clock, reads, monkeypatch,
-                                   hours, due):
+                                   hours, later, due):
     monkeypatch.setenv("AGENT_HISTORY_SHIP_FULL_HOURS", hours)
     transcripts("p", "s", [turn(1)])
     ship.run()
-    clock["h"] = 30
+    clock["h"] += later
     reads.clear()
     ship.run()
     assert len(reads) == due
 
 
-def test_a_clock_set_far_back_does_not_put_the_full_read_off(transcripts, hub, clock,
-                                                             reads):
-    clock["h"] = 1000
+@pytest.mark.parametrize("back", [0.1, 23, 1000])
+def test_a_full_read_dated_in_the_future_is_done_again(transcripts, hub, clock, reads,
+                                                       back):
+    clock["h"] = 1 + back
     transcripts("p", "s", [turn(1)])
     ship.run()
     clock["h"] = 1
     reads.clear()
+    ship.run()
+    ship.run()
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("hours", ["", "0"])
+@pytest.mark.parametrize("key", ["full_read_at", "full_read_started"])
+@pytest.mark.parametrize("value", [
+    "nan", "inf", "-inf", "-5", "?", "", None, b"\xff", "9e9"])
+def test_a_saved_time_that_cannot_be_right_means_a_clean_full_read(
+        transcripts, hub, settled, waiting, monkeypatch, capsys, reads,
+        hours, key, value):
+    monkeypatch.setenv("AGENT_HISTORY_SHIP_FULL_HOURS", hours)
+    path = transcripts("p", "s", [turn(2)])
+    look = ship._look(path)
+    monkeypatch.setattr(ship, "_look", lambda path: look)
+    ship.run()
+    path.write_text(path.read_text().replace(TEXT % 2, TEXT % 7))   # no stat shows it
+    state_sql("INSERT OR REPLACE INTO meta(key, value) VALUES (?, CAST(? AS TEXT))",
+              key, value)
+    reads.clear()
+    capsys.readouterr()
+    assert ship.run() == 0
+    assert "missing or not valid" in capsys.readouterr().out
+    assert len(reads) == 2
+    assert texts(hub) == [TEXT % 1, TEXT % 2, TEXT % 7]
+    reads.clear()
+    assert ship.run() == 0
+    assert reads == []                              # and the times are good again
+
+
+def test_a_missing_time_means_a_full_read(transcripts, hub, settled, reads):
+    transcripts("p", "s", [turn(1)])
+    ship.run()
+    state_sql("DELETE FROM meta WHERE key = 'full_read_at'")
+    reads.clear()
+    ship.run()
     ship.run()
     assert len(reads) == 1
 
@@ -1019,6 +1267,39 @@ def test_backfill_still_finds_what_only_the_index_has(transcripts, hub, settled,
     assert texts(hub) == [TEXT % 1]
     ship.run(backfill=True)
     assert texts(hub) == [TEXT % 1, TEXT % 2]
+
+
+@needs_vec
+@pytest.mark.parametrize("fault", ["record", "index", "watermark"])
+def test_a_bad_backfill_stops_nothing_and_is_tried_again(
+        transcripts, hub, settled, fake_embed, monkeypatch, capsys, fault):
+    gone = [transcripts("p", f"gone{n}", [turn(n, session=f"gone{n}")]) for n in (2, 3)]
+    index.run()
+    for path in gone:
+        path.unlink()
+    transcripts("p", "kept", [turn(1)])
+    db = store.open_for_maintenance()
+    with monkeypatch.context() as m:
+        if fault == "record":
+            with db:
+                db.execute("UPDATE chunks SET cwd = x'ff' WHERE text = ?", (TEXT % 2,))
+        elif fault == "index":
+            def fails():
+                raise sqlite3.OperationalError("disk I/O error")
+            m.setattr(store, "open_for_maintenance", fails)
+        else:
+            ship.run(migrate_only=True)
+            state_sql("INSERT INTO meta VALUES ('backfill_id', '?')")
+        assert ship.run(backfill=True) == 0
+    err = capsys.readouterr().err
+    first = {"record": [1, 3], "index": [1], "watermark": [1, 2, 3]}[fault]
+    assert texts(hub) == [TEXT % n for n in first]
+    assert ("the local index" in err) == (fault != "watermark")
+    with db:
+        db.execute("UPDATE chunks SET cwd = '/work'")
+    db.close()
+    assert ship.run(backfill=True) == 0
+    assert texts(hub) == [TEXT % n for n in (1, 2, 3)]
 
 
 def test_full_reads_everything_again_and_sends_only_what_is_missing(

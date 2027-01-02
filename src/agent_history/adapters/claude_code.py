@@ -157,6 +157,9 @@ class ClaudeCodeAdapter:
                 _hash_up_to(handle, position["offset"], hasher)
                 if hasher.hexdigest() == position["sha256"]:
                     offset = position["offset"]
+                    if not (isinstance(position["bridges"], dict)
+                            and isinstance(position["fork"], dict)):
+                        raise ValueError("damaged read position")
                     bridges = dict(position["bridges"])
                     fork = dict(position["fork"])
                     parents.update(position["parents"])
@@ -417,8 +420,9 @@ class _Dropped:
 def _parents_known(known: _KnownParents, position: dict | None) -> bool:
     """Whether every parent relied on at ``position`` still has its own text.
 
-    Once a parent's file is gone, the fork's copies are the only record."""
-    return all(p in known for p in (position or {}).get("parents", ()))
+    Once a parent's file is gone, the fork's copies are the only record.
+    Raises when the position does not say, so that it is not relied on."""
+    return all(p in known for p in position["parents"])
 
 
 def _hash_up_to(handle: BinaryIO, length: int, hasher) -> None:

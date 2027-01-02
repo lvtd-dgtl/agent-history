@@ -171,7 +171,7 @@ def ship_state_path() -> Path:
 
 def ship_full_hours() -> float:
     """How old the last full read may get before `ship` does another
-    ($AGENT_HISTORY_SHIP_FULL_HOURS, default 24; 0 turns it off)."""
+    ($AGENT_HISTORY_SHIP_FULL_HOURS, default 24; 0 or less turns it off)."""
     try:
         hours = float(_env("AGENT_HISTORY_SHIP_FULL_HOURS", "") or 24)
     except ValueError:
