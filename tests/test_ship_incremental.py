@@ -11,6 +11,7 @@ import random
 import shutil
 import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 
@@ -185,7 +186,8 @@ def test_every_adapter_is_skipped_when_unchanged_and_read_when_not(
     ship.run()                              # a -wal may appear on the first read
     reads.clear()
     assert ship.run() == 0
-    assert reads == []
+    always = 3 if config.WINDOWS else 0     # the databases
+    assert len(reads) == always
     assert len(shipped(hub)) == 10
 
     for count, (name, add) in enumerate(every_store.items(), 11):
@@ -193,7 +195,8 @@ def test_every_adapter_is_skipped_when_unchanged_and_read_when_not(
         reads.clear()
         assert ship.run() == 0
         assert len(shipped(hub)) == count, name
-        assert len(reads) == 1, name
+        if not always:
+            assert len(reads) == 1, name
 
 
 def test_records_is_every_source_in_order(every_store):
@@ -406,6 +409,20 @@ def test_rows_still_in_the_wal_and_rows_updated_in_place_ship(
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
     ship.run()
     assert texts(hub) == ["the corrected wording here", "the original wording here"]
+
+
+def test_a_database_on_a_windows_drive_is_always_read(
+        wal_hermes, hub, settled, reads, monkeypatch):
+    """Its stat may not show a commit while the writer has it open."""
+    ship.run()
+    ship.run()
+    reads.clear()
+    real = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda self, **k: (
+        Path("/mnt/c/Users/me/.hermes/state.db") if self.name == "state.db"
+        else real(self, **k)))
+    ship.run()
+    assert len(reads) == 1
 
 
 def test_a_database_that_fails_half_way_is_read_again(

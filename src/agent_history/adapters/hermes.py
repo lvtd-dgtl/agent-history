@@ -25,8 +25,8 @@ from typing import Iterator
 
 from .. import config
 from ..textproc import MIN_CHARS, scrub
-from . import Record, Source, Unreadable, read_all
-from ._sqlite import open_readonly, watched
+from . import Record, Source, Unreadable, _sqlite, read_all
+from ._sqlite import open_readonly
 
 AGENT = "hermes"
 
@@ -45,7 +45,7 @@ class HermesAdapter:
 
     def sources(self) -> Iterator[Source]:
         for path in self.roots():
-            yield Source(str(path), watched(path), partial(self._read_db, path))
+            yield _sqlite.source(path, partial(self._read_db, path))
 
     def _read_db(self, path: Path) -> Iterator[Record]:
         profile = path.parent.name  # .hermes-ops, .hermes-family, ...
