@@ -13,14 +13,21 @@ they have no corresponding tags.
 
 ### Changed
 - **`ship` reads only what changed.** Every run used to parse all history on
-  the machine and drop what was already sent. Now an unchanged transcript,
-  document or database is skipped, and a transcript that grew is read from
-  where the last run stopped (a hash of the earlier bytes guards against a
-  rewritten file). What is shipped is the same. The first run after an upgrade
-  still reads everything once and re-sends nothing.
+  the machine and drop what was already sent. Now an unchanged file is
+  skipped, and a Claude Code transcript that grew is read from where the last
+  run stopped (a hash of the earlier bytes guards against a rewritten file).
+  Other files are read whole when they change, and databases on every run.
+  What is shipped is the same.
+- `ship` still reads everything on the first run after an upgrade and when the
+  last full read is over 24 hours old (`AGENT_HISTORY_SHIP_FULL_HOURS`, `0` to
+  turn off), and re-sends nothing.
 
 ### Added
 - `ship --full` re-reads all history on demand, as a repair.
+
+### Fixed
+- One unreadable or malformed source no longer stops `ship`: it is named on
+  stderr, the rest is shipped, and it is tried again on the next run.
 
 ## [0.21.1] — 2026-12-11
 

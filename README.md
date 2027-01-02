@@ -770,15 +770,22 @@ $ agent-history ship --dry-run              # counts only, writes and sends noth
 $ agent-history ship                        # new records since last time
 $ agent-history ship --backfill-from-index  # also chunks already in your index,
                                             # incl. transcripts that no longer exist
-$ agent-history ship --full                 # re-read everything, as a repair
+$ agent-history ship --full                 # re-read everything now, as a repair
 ```
 
-A run reads only what changed since the last one: an unchanged file or
-database is skipped on its `stat`, and a transcript that grew is read from
-where the last run stopped, once a hash shows the part before it is the same.
-What was read is kept in `ship.db` and only ever saves work, since every
-record is still checked against what was already sent. The first run after an
-upgrade reads everything once, as does `--full`.
+A run reads only what changed since the last one. A file whose `stat` is
+unchanged is skipped. A Claude Code transcript that grew is read from where
+the last run stopped, once a hash shows the part before it is the same. Every
+other kind of file is read whole when it changes, and databases (Hermes,
+OpenCode, T3 Code) are read on every run. What was read is kept in `ship.db`
+and only ever saves work, since every record is still checked against what was
+already sent.
+
+No `stat` shows every change, so a run also reads everything when the last
+full read is over 24 hours old (`AGENT_HISTORY_SHIP_FULL_HOURS`; `0` turns
+this off), on the first run after an upgrade, and with `--full`. It says so
+when it does, and one that is cut short goes on in the next run. A file that
+cannot be read is named on stderr and tried again; it does not stop the rest.
 
 Run it from a timer (`deploy/machine/`: a systemd user unit every 2
 minutes). With `AGENT_HISTORY_HUB_INGEST` set, the SessionEnd/PreCompact
@@ -1432,6 +1439,7 @@ is no daemon, no server, and no separate process to keep alive.
 | `AGENT_HISTORY_REDACT` | off (on under strict) | `on` replaces secrets with typed markers at ingest; `off` forces verbatim even under strict. Never applies to `ship` (always redacts) or a hub (always on) |
 | `AGENT_HISTORY_MACHINE` | short hostname | This machine's name in a shared index |
 | `AGENT_HISTORY_HUB_INGEST` | – | rsync destination for `ship`, e.g. `ahub@host:` |
+| `AGENT_HISTORY_SHIP_FULL_HOURS` | `24` | `ship` re-reads all history when its last full read is older than this; `0` turns that off |
 | `AGENT_HISTORY_HUB_KEY` | – | ssh identity file for uploads |
 | `AGENT_HISTORY_REMOTE` | – | `ssh://user@host[:port]` hub to search; merges with local results |
 | `AGENT_HISTORY_REMOTE_KEY` | – | ssh identity file for hub searches |
