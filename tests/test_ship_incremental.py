@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import random
 import shutil
 import sqlite3
 import time
-from pathlib import Path
 
 import pytest
 
@@ -22,7 +22,6 @@ import test_adapter_hermes as hm
 import test_adapter_openclaw as oc
 import test_adapter_t3code as t3
 from agent_history import adapters, cli, config, index, ship, store, sync
-from agent_history.adapters import Unreadable
 from agent_history.adapters.claude_code import ClaudeCodeAdapter
 from agent_history.adapters.hermes import HermesAdapter
 from conftest import msg
@@ -109,9 +108,11 @@ def append(path, *messages):
 
 
 def rows():
+    """key -> (stat, position), as stored."""
     db = sqlite3.connect(config.ship_state_path())
     try:
-        return dict(db.execute("SELECT key, stat FROM ship_sources"))
+        return {k: (s, p) for k, s, p in
+                db.execute("SELECT key, stat, position FROM ship_sources")}
     finally:
         db.close()
 
@@ -177,17 +178,18 @@ def every_store(isolated_env, monkeypatch, transcripts, opencode_db):  # noqa: F
     t3db.close()
 
 
-def test_every_adapter_is_skipped_when_unchanged_and_read_when_not(
+DATABASES = {"hermes", "opencode", "t3code"}
+
+
+def test_unchanged_files_are_skipped_and_databases_always_read(
         every_store, hub, settled, reads):
     names = {a.name for a in adapters.available_adapters()} - {"inbox"}
     assert names == set(every_store), "a new adapter needs a case here"
     assert ship.run() == 0
     assert len(shipped(hub)) == 10          # one each, and Claude's memory file
-    ship.run()                              # a -wal may appear on the first read
     reads.clear()
     assert ship.run() == 0
-    always = 3 if config.WINDOWS else 0     # the databases
-    assert len(reads) == always
+    assert len(reads) == 3 and all(".db" in k or ".sqlite" in k for k in reads)
     assert len(shipped(hub)) == 10
 
     for count, (name, add) in enumerate(every_store.items(), 11):
@@ -195,16 +197,90 @@ def test_every_adapter_is_skipped_when_unchanged_and_read_when_not(
         reads.clear()
         assert ship.run() == 0
         assert len(shipped(hub)) == count, name
-        if not always:
-            assert len(reads) == 1, name
+        assert len(reads) == (3 if name in DATABASES else 4), name
 
 
-def test_records_is_every_source_in_order(every_store):
-    for adapter in adapters.available_adapters():
-        if adapter.name != "inbox":
-            whole = list(adapter.records())
-            assert whole and whole == [
-                r for s in adapter.sources() for r in s.read()], adapter.name
+def test_records_come_whole_and_in_their_documented_order(
+        isolated_env, monkeypatch, transcripts, opencode_db):  # noqa: F811
+    """Two sources each, against an order written down here (or taken from the
+    directory itself where an adapter promises none)."""
+    root = isolated_env
+    want = {}
+    for name in ("s-a", "s-b"):
+        transcripts("proj", name, [msg(
+            "user", f"a long enough claude text in {name}", session=name)])
+    (root / "projects/proj/memory").mkdir()
+    (root / "projects/proj/memory/M.md").write_text("claude memory comes last")
+    want["claude-code"] = [f"a long enough claude text in {p.stem}"
+                           for p in (root / "projects").rglob("*.jsonl")
+                           ] + ["claude memory comes last"]
+
+    day = root / "codex/2026/08/09"
+    day.mkdir(parents=True)
+    for name in ("a", "b"):
+        append(day / f"rollout-{name}.jsonl", cx.meta(f"sess-{name}"),
+               cx.message("user", f"a long enough codex text in rollout-{name}"))
+    want["codex"] = [f"a long enough codex text in {p.stem}"
+                     for p in (root / "codex").rglob("rollout-*.jsonl")]
+
+    for name in ("b", "a"):
+        gm.chat(root, [gm.HEADER, gm.msg("m1", "user", f"a long enough gemini text in {name}")],
+                project=name)
+        gk.write_session(root, [gk._update(
+            "user_message_chunk", f"a long enough grok text in {name}", 1795230000)], group=name)
+        path = root / f"openclaw/agents/{name}/sessions/x.jsonl"
+        path.parent.mkdir(parents=True)
+        append(path, oc.header(), oc.message("user", f"a long enough openclaw text in {name}"))
+    (root / "openclaw/workspace").mkdir()
+    (root / "openclaw/workspace/MEMORY.md").write_text("openclaw memory comes last")
+    want["gemini-cli"] = ["a long enough gemini text in a", "a long enough gemini text in b"]
+    want["grok"] = ["a long enough grok text in a", "a long enough grok text in b"]
+    want["openclaw"] = ["a long enough openclaw text in a", "a long enough openclaw text in b",
+                        "openclaw memory comes last"]
+
+    profiles = []
+    for name in ("z-first", "a-second"):        # the order they are named in
+        db = hm.make_profile(root / "hermes", name)
+        db.execute("INSERT INTO messages (session_id, role, content, timestamp) "
+                   "VALUES ('h', 'user', ?, 1770000000.5)",
+                   (f"a long enough hermes text in {name}",))
+        db.commit()
+        db.close()
+        profiles.append(str(root / "hermes" / name))
+    monkeypatch.setenv("AGENT_HISTORY_HERMES_DIRS", os.pathsep.join(profiles))
+    want["hermes"] = ["a long enough hermes text in z-first",
+                      "a long enough hermes text in a-second"]
+
+    opencode_db("ses-1", "m-1", "user", "a long enough opencode text in part one")
+    want["opencode"] = ["a long enough opencode text in part one"]    # only ever one database
+
+    db = t3.make_db(root)
+    t3.add_thread(db, "t-agy", "antigravity")
+    t3.add_msg(db, "t-agy", "user", "a long enough t3 text in store one")
+    db.close()
+    other = root / "t3/other.sqlite"
+    shutil.copy(root / "t3/statev2.sqlite", other)
+    db = sqlite3.connect(other)
+    db.execute("UPDATE orchestration_v2_projection_messages SET payload_json = ?",
+               (json.dumps({"text": "a long enough t3 text in store two"}),))
+    db.commit()
+    db.close()
+    monkeypatch.setenv("AGENT_HISTORY_T3_DBS", os.pathsep.join(
+        [str(root / "t3/statev2.sqlite"), str(other)]))
+    want["t3code"] = ["a long enough t3 text in store one", "a long enough t3 text in store two"]
+
+    for d in ("y-first", "b-second"):
+        (root / d).mkdir()
+        for n in ("2", "1"):
+            (root / d / f"{n}.md").write_text(f"a long enough docs text in {d} {n}")
+    monkeypatch.setenv("AGENT_HISTORY_DOCS_DIRS", os.pathsep.join(
+        [str(root / "y-first"), str(root / "b-second")]))
+    want["docs"] = [f"a long enough docs text in {d} {n}"
+                    for d in ("y-first", "b-second") for n in "12"]
+
+    got = {a.name: [r.text for r in a.records()]
+           for a in adapters.available_adapters() if a.name != "inbox"}
+    assert got == want
 
 
 # ---------------------------------------------------------- transcript tails
@@ -214,12 +290,12 @@ def test_only_the_new_part_of_a_transcript_is_parsed(transcripts, hub, settled,
     path = transcripts("p", "s", [turn(1)])
     ship.run()
     offsets = []
-    real = ClaudeCodeAdapter.read_tail
+    real = ClaudeCodeAdapter._read_from
 
-    def spy(self, path, offset=0, *a, **k):
+    def spy(self, handle, path, offset, *a, **k):
         offsets.append(offset)
-        return real(self, path, offset, *a, **k)
-    monkeypatch.setattr(ClaudeCodeAdapter, "read_tail", spy)
+        return real(self, handle, path, offset, *a, **k)
+    monkeypatch.setattr(ClaudeCodeAdapter, "_read_from", spy)
     size = path.stat().st_size
     append(path, turn(2))
     ship.run()
@@ -258,7 +334,7 @@ def test_a_just_written_file_is_looked_at_again(transcripts, hub, monkeypatch):
     """A second write inside one clock tick changes no timestamp at all."""
     path = transcripts("p", "s", [turn(1)])
     frozen = json.dumps("same stat"), time.time()
-    monkeypatch.setattr(ship, "_look", lambda files: frozen)
+    monkeypatch.setattr(ship, "_look", lambda path: frozen)
     ship.run()
     path.write_text(path.read_text().replace(TEXT % 1, TEXT % 7))
     ship.run()
@@ -411,22 +487,33 @@ def test_rows_still_in_the_wal_and_rows_updated_in_place_ship(
     assert texts(hub) == ["the corrected wording here", "the original wording here"]
 
 
-def test_a_database_on_a_windows_drive_is_always_read(
-        wal_hermes, hub, settled, reads, monkeypatch):
-    """Its stat may not show a commit while the writer has it open."""
+@posix_only
+def test_a_commit_behind_a_symlinked_database_ships(wal_hermes, hub, settled,
+                                                    isolated_env, monkeypatch):
+    """The -wal lies beside the file the link points to, not beside the link."""
+    linked = isolated_env / "hermes/linked"
+    linked.mkdir()
+    (linked / "state.db").symlink_to(isolated_env / "hermes/hermes-ops/state.db")
+    monkeypatch.setenv("AGENT_HISTORY_HERMES_DIRS", str(linked))
     ship.run()
+    wal_hermes.execute("UPDATE messages SET content = 'the corrected wording here'")
+    wal_hermes.commit()
     ship.run()
-    reads.clear()
-    real = Path.resolve
-    monkeypatch.setattr(Path, "resolve", lambda self, **k: (
-        Path("/mnt/c/Users/me/.hermes/state.db") if self.name == "state.db"
-        else real(self, **k)))
-    ship.run()
-    assert len(reads) == 1
+    assert texts(hub) == ["the corrected wording here", "the original wording here"]
 
 
-def test_a_database_that_fails_half_way_is_read_again(
-        wal_hermes, hub, settled, monkeypatch):
+def test_a_commit_no_stat_shows_ships(wal_hermes, hub, settled, monkeypatch):
+    """A commit can reach the files before readers can see it."""
+    monkeypatch.setattr(ship, "_look", lambda path: ("an old stat", 0.0))
+    ship.run()
+    wal_hermes.execute("UPDATE messages SET content = 'the corrected wording here'")
+    wal_hermes.commit()
+    ship.run()
+    assert texts(hub) == ["the corrected wording here", "the original wording here"]
+
+
+def test_a_database_that_fails_half_way_is_named_and_read_again(
+        wal_hermes, hub, settled, monkeypatch, capsys):
     wal_hermes.execute("INSERT INTO messages (session_id, role, content, timestamp) "
                        "VALUES ('h', 'user', 'a second row to be read', 1770000001.5)")
     wal_hermes.commit()
@@ -438,6 +525,7 @@ def test_a_database_that_fails_half_way_is_read_again(
     monkeypatch.setattr(HermesAdapter, "_read", breaks)
     assert ship.run() == 0
     assert texts(hub) == ["the original wording here"]
+    assert "state.db (OperationalError)" in capsys.readouterr().err
     monkeypatch.setattr(HermesAdapter, "_read", real)
     ship.run()
     assert texts(hub) == ["a second row to be read", "the original wording here"]
@@ -445,34 +533,225 @@ def test_a_database_that_fails_half_way_is_read_again(
 
 # ------------------------------------------------- held back, or unreadable
 
+GROK = [gk._update("user_message_chunk", "the question is complete", 1795230000),
+        gk._update("agent_message_chunk", "the answer may still be streaming", 1795230001)]
+
+
 def test_groks_held_back_message_ships_though_the_file_never_changes(
-        isolated_env, hub, monkeypatch):
-    monkeypatch.setattr(ship, "SETTLE_SECONDS", 0.0)    # the adapter's own rule
-    gk.write_session(isolated_env, [
-        gk._update("user_message_chunk", "the question is complete", 1795230000),
-        gk._update("agent_message_chunk", "the answer may still be streaming", 1795230001),
-    ], age=1)
+        isolated_env, hub, monkeypatch, capsys):
+    gk.write_session(isolated_env, GROK, age=1)
+    monkeypatch.setattr(ship, "SETTLE_SECONDS", 0.0)    # Grok's word alone counts
     ship.run()
     assert texts(hub) == ["the question is complete"]
+    assert capsys.readouterr().err == ""                # held back is not an error
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 60)
     ship.run()
     assert len(shipped(hub)) == 2
 
 
-def test_a_source_that_could_not_be_opened_is_tried_again(
-        transcripts, hub, settled, monkeypatch):
-    transcripts("p", "s", [turn(1)])
-    real = ClaudeCodeAdapter._resume
+def test_a_message_held_back_by_a_clock_step_ships_later(isolated_env, hub,
+                                                         monkeypatch):
+    """`ship` sees the file at age 31, Grok at age 29 in the same pass."""
+    path = gk.write_session(isolated_env, GROK)
+    st = path.stat()
+    changed = max(st.st_mtime, st.st_ctime)
+    os.utime(path, (changed, changed))
+    clock = {"ship": 31.0, "grok": 29.0}
 
-    def refuse(self, path, *a):
-        raise Unreadable(str(path))
-    monkeypatch.setattr(ClaudeCodeAdapter, "_resume", refuse)
+    class Clock:
+        def __init__(self, who):
+            self.who = who
+
+        def time(self):
+            return changed + clock[self.who]
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    from agent_history.adapters import grok
+    monkeypatch.setattr(ship, "time", Clock("ship"))
+    monkeypatch.setattr(grok, "time", Clock("grok"))
+    ship.run()
+    assert texts(hub) == ["the question is complete"]
+    clock.update(ship=120.0, grok=120.0)
+    ship.run()
+    assert len(shipped(hub)) == 2
+
+
+class Broken:
+    """An open file whose reads fail after ``good`` lines or blocks."""
+
+    def __init__(self, fh, good):
+        self.fh, self.good = fh, good
+
+    def _next(self, get):
+        if self.good <= 0:
+            raise OSError(5, "Input/output error")
+        self.good -= 1
+        return get()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return self._next(lambda: next(self.fh))
+
+    def read(self, *a):
+        return self._next(lambda: self.fh.read(*a))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.fh.close()
+
+    def __getattr__(self, name):
+        return getattr(self.fh, name)
+
+
+@pytest.fixture
+def bad_disk(monkeypatch):
+    """bad_disk(path, good) breaks opening ``path`` (good=None) or reading it."""
+    broken = {}
+    real = pathlib.Path.open
+
+    def opens(self, *a, **k):
+        if self in broken:
+            if broken[self] is None:
+                raise PermissionError(13, "Permission denied")
+            return Broken(real(self, *a, **k), broken[self])
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "open", opens)
+    return broken
+
+
+@pytest.mark.parametrize("good", [None, 0, 1])
+@pytest.mark.parametrize("kind", ["claude", "codex", "gemini", "grok", "openclaw"])
+def test_a_source_that_cannot_be_read_is_named_and_stops_nothing(
+        isolated_env, transcripts, hub, settled, bad_disk, capsys, kind, good):
+    """Opening it fails, or a later read does; the rest ships, and so does it
+    once the disk is well."""
+    root = isolated_env
+    if kind == "claude":
+        path = transcripts("p", "bad", [turn(1), turn(2)])
+    elif kind == "codex":
+        path = root / "codex/rollout-bad.jsonl"
+        path.parent.mkdir()
+        append(path, cx.meta(), cx.message("user", TEXT % 1), cx.message("user", TEXT % 2))
+    elif kind == "gemini":
+        path = gm.chat(root, [gm.HEADER, gm.msg("a", "user", TEXT % 1),
+                              gm.msg("b", "user", TEXT % 2)])
+    elif kind == "grok":
+        path = gk.write_session(root, [
+            gk._update("user_message_chunk", TEXT % 1, 1795230000),
+            gk._update("agent_message_chunk", TEXT % 2, 1795230001)])
+    else:
+        path = root / "openclaw/agents/a/sessions/x.jsonl"
+        path.parent.mkdir(parents=True)
+        append(path, oc.header(), oc.message("user", TEXT % 1), oc.message("user", TEXT % 2))
+    transcripts("p", "fine", [turn(9, session="fine")])
+    bad_disk[path] = good
     assert ship.run() == 0
-    assert shipped(hub) == [] and rows() == {}
-    monkeypatch.setattr(ClaudeCodeAdapter, "_resume", real)
+    assert TEXT % 9 in texts(hub) and TEXT % 2 not in texts(hub)
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert ("Permission denied" if good is None else "Input/output error") in err
+    bad_disk.clear()
+    assert ship.run() == 0
+    assert texts(hub) == [TEXT % 1, TEXT % 2, TEXT % 9]
+
+
+def test_a_read_that_fails_while_checking_the_earlier_bytes(
+        transcripts, hub, settled, bad_disk, capsys):
+    path = transcripts("p", "s", [turn(1)])
+    transcripts("p", "fine", [turn(9, session="fine")])
+    ship.run()
+    append(path, turn(2))
+    bad_disk[path] = 0
+    assert ship.run() == 0
+    assert str(path) in capsys.readouterr().err
+    bad_disk.clear()
+    ship.run()
+    assert texts(hub) == [TEXT % 1, TEXT % 2, TEXT % 9]
+
+
+def test_a_failed_write_still_stops_the_run(transcripts, hub, settled, monkeypatch):
+    """Only the source's own errors are passed over."""
+    transcripts("p", "s", [turn(1)])
+    monkeypatch.setattr(ship, "BATCH_LINES", 1)     # so add() writes the batch
+
+    real, failed = ship.Batches.flush, []
+
+    def full_disk(self):
+        if not failed:          # once: a later flush that works must not hide it
+            failed.append(1)
+            raise OSError(28, "No space left on device")
+        real(self)
+    with monkeypatch.context() as m:
+        m.setattr(ship.Batches, "flush", full_disk)
+        with pytest.raises(OSError, match="No space"):
+            ship.run()
+    assert rows() == {}
     ship.run()
     assert texts(hub) == [TEXT % 1]
+
+
+def test_a_bridge_for_a_session_called_fork_does_not_break_the_tail(
+        transcripts, hub, settled, capsys):
+    path = transcripts("p", "s", [
+        {"type": "bridge-session", "sessionId": "_fork", "bridgeSessionId": "cse_example"}])
+    ship.run()
+    append(path, turn(1), turn(2, session="_fork"))
+    assert ship.run() == 0
+    got = {r["text"]: r.get("aliases") for r in shipped(hub)}
+    assert got == {TEXT % 1: None, TEXT % 2: [["cse", "cse_example"]]}
+    assert capsys.readouterr().err == ""
+    # sync keeps both in one map
+    ad = ClaudeCodeAdapter()
+    _, end, state = ad.read_tail(path, 0, parents=frozenset())
+    append(path, turn(3))
+    records, _, _ = ad.read_tail(path, end, {"_fork": "cse_example"}, parents=frozenset())
+    assert [r.text for r in records] == [TEXT % 3]
+
+
+def test_a_position_that_cannot_be_used_means_a_read_from_the_start(
+        transcripts, hub, settled, capsys):
+    path = transcripts("p", "s", [turn(1)])
+    ship.run()
+    db = sqlite3.connect(config.ship_state_path())
+    (position,), = db.execute("SELECT position FROM ship_sources")
+    db.execute("UPDATE ship_sources SET position = ?",
+               (json.dumps({**json.loads(position), "fork": "nonsense"}),))
+    db.commit()
+    db.close()
+    append(path, turn(2))
+    assert ship.run() == 0
+    assert "reading it from the start" in capsys.readouterr().err
+    assert texts(hub) == [TEXT % 1, TEXT % 2]
+    ship.run()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("bad", [
+    msg("user", "half an emoji \ud83d in the text"),
+    msg("user", "a fine text in a strange place", cwd="/work/\ud83d"),
+    msg("user", "a fine text with a strange id", session=5),
+    msg("user", "a fine text with a stranger id", session=["x"]),
+], ids=["text", "cwd", "session number", "session list"])
+def test_a_malformed_record_stops_neither_the_run_nor_waiting_batches(
+        transcripts, hub, settled, monkeypatch, capsys, bad):
+    transcripts("p", "first", [turn(1)])
+    good = ship.upload
+    monkeypatch.setattr(ship, "upload", lambda *a: False)
+    ship.run()                                      # leaves a batch waiting
+    monkeypatch.setattr(ship, "upload", good)
+    path = transcripts("p", "bad", [bad])
+    transcripts("p", "last", [turn(2, session="last")])
+    capsys.readouterr()
+    assert ship.run() == 0
+    assert texts(hub) == [TEXT % 1, TEXT % 2]
+    assert path.name in capsys.readouterr().err
 
 
 # ---------------------------------------------------------- killed part-way
@@ -494,17 +773,38 @@ def test_a_run_killed_before_queuing_ships_everything_next_time(
     assert set(texts(hub)) == {TEXT % n for n in range(3)}
 
 
+def test_a_run_killed_between_queuing_and_saving_sends_once(
+        transcripts, hub, settled, monkeypatch, reads):
+    transcripts("p", "s", [turn(1)])
+    with monkeypatch.context() as m:
+        def die(*a, **k):
+            raise KeyboardInterrupt
+        m.setattr(ship.State, "save_sources", die)
+        with pytest.raises(KeyboardInterrupt):
+            ship.run()
+    db = sqlite3.connect(config.ship_state_path())
+    assert db.execute("SELECT count(*) FROM queued").fetchone() == (1,)
+    db.close()
+    assert rows() == {} and shipped(hub) == []
+    reads.clear()
+    ship.run()
+    assert len(reads) == 1
+    assert texts(hub) == [TEXT % 1]
+
+
 def test_a_killed_run_keeps_its_last_checkpoint(transcripts, hub, settled,
                                                 monkeypatch, reads):
     for n in range(4):
         transcripts("p", f"s{n}", [turn(n, session=f"s{n}")])
     monkeypatch.setattr(ship, "CHECKPOINT_SECONDS", 0.0)
+    ship.run(migrate_only=True)     # reads everything once, on a new ship.db
+    reads.clear()
     real = ship._add_records
     with monkeypatch.context() as m:
         def die_on_third(batches, records):
             if len(reads) == 3:
                 raise KeyboardInterrupt
-            real(batches, records)
+            return real(batches, records)
         m.setattr(ship, "_add_records", die_on_third)
         with pytest.raises(KeyboardInterrupt):
             ship.run()
@@ -518,7 +818,7 @@ def test_a_killed_run_keeps_its_last_checkpoint(transcripts, hub, settled,
 # ------------------------------------------------------ state, old and shared
 
 def test_state_from_an_older_version_resends_nothing_and_misses_nothing(
-        transcripts, hub, settled):
+        transcripts, hub, settled, capsys):
     """An 0.21 ship.db: no ship_sources table, one record shipped, and sync's
     `files` rows claiming both transcripts are done."""
     old = transcripts("p", "s1", [turn(1, session="s1")])
@@ -540,8 +840,11 @@ def test_state_from_an_older_version_resends_nothing_and_misses_nothing(
         db.execute("INSERT INTO files VALUES (?,?,?,?,'{}')",
                    (str(path.resolve()), st.st_size, st.st_mtime_ns, st.st_size))
     db.commit()
+    before = list(db.iterdump())
+    assert ship.run(dry_run=True) == 0
+    assert "1 new record(s) would ship" in capsys.readouterr().out
+    assert list(db.iterdump()) == before        # schema and rows as they were
     db.close()
-    assert ship.run(dry_run=True) == 0          # reads the old file as it is
     assert ship.run() == 0
     assert texts(hub) == [TEXT % 2]
 
@@ -578,6 +881,103 @@ def test_a_transcript_ship_sent_is_still_indexed_by_sync(transcripts, hub, settl
     assert [r[0] for r in db.execute("SELECT text FROM chunks")] == [TEXT % 1]
     db.close()
     assert len(shipped(hub)) == 1
+
+
+# --------------------------------------------------------- the daily full read
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Hours to run ahead of the real clock."""
+    real = time.time
+    ahead = {"h": 1.0}
+    monkeypatch.setattr(time, "time", lambda: real() + ahead["h"] * 3600)
+    return ahead
+
+
+def test_a_change_no_stat_shows_ships_within_a_day(transcripts, hub, clock,
+                                                   monkeypatch, capsys):
+    path = transcripts("p", "s", [turn(1)])
+    monkeypatch.setattr(ship, "_look", lambda path: ("an old stat", 0.0))
+    ship.run()
+    path.write_text(path.read_text().replace(TEXT % 1, TEXT % 7))
+    clock["h"] = 24.9
+    capsys.readouterr()
+    ship.run()
+    assert texts(hub) == [TEXT % 1]                 # the miss this bounds
+    assert "full read" not in capsys.readouterr().out
+    clock["h"] = 25.1
+    ship.run()
+    assert "full read of all history (the last one is over 24 h old)" \
+        in capsys.readouterr().out
+    assert texts(hub) == [TEXT % 1, TEXT % 7]
+    ship.run()
+    assert "full read" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("hours, due", [
+    ("0", False), ("2", True), ("100", False), ("", True), ("soon", True), ("nan", True)])
+def test_the_interval_is_a_setting(transcripts, hub, clock, reads, monkeypatch,
+                                   hours, due):
+    monkeypatch.setenv("AGENT_HISTORY_SHIP_FULL_HOURS", hours)
+    transcripts("p", "s", [turn(1)])
+    ship.run()
+    clock["h"] = 30
+    reads.clear()
+    ship.run()
+    assert len(reads) == due
+
+
+def test_a_clock_set_far_back_does_not_put_the_full_read_off(transcripts, hub, clock,
+                                                             reads):
+    clock["h"] = 1000
+    transcripts("p", "s", [turn(1)])
+    ship.run()
+    clock["h"] = 1
+    reads.clear()
+    ship.run()
+    assert len(reads) == 1
+
+
+def test_a_full_read_cut_short_goes_on_and_counts_from_its_start(
+        transcripts, hub, clock, reads, monkeypatch, capsys):
+    for n in range(4):
+        transcripts("p", f"s{n}", [turn(n, session=f"s{n}")])
+    ship.run()
+    clock["h"] = 30
+    monkeypatch.setattr(ship, "CHECKPOINT_SECONDS", 0.0)
+    real = ship._add_records
+    reads.clear()
+    with monkeypatch.context() as m:
+        def die_on_third(batches, records):
+            if len(reads) == 3:
+                raise KeyboardInterrupt
+            return real(batches, records)
+        m.setattr(ship, "_add_records", die_on_third)
+        with pytest.raises(KeyboardInterrupt):
+            ship.run()
+    reads.clear()
+    capsys.readouterr()
+    clock["h"] = 40
+    ship.run()
+    assert "cut short" in capsys.readouterr().out
+    assert len(reads) == 2
+    clock["h"] = 53                                 # 23 h after it began
+    reads.clear()
+    ship.run()
+    assert reads == []
+    clock["h"] = 55                                 # 25 h after, 15 h after it ended
+    ship.run()
+    assert len(reads) == 4
+
+
+def test_a_dry_run_does_not_count_as_the_full_read(transcripts, hub, clock, reads):
+    transcripts("p", "s", [turn(1)])
+    ship.run()
+    clock["h"] = 30
+    reads.clear()
+    ship.run(dry_run=True)
+    ship.run()
+    assert len(reads) == 2
 
 
 # --------------------------------------------------------- the other options
@@ -642,14 +1042,15 @@ def test_full_reads_everything_again_and_sends_only_what_is_missing(
 
 
 @posix_only
-def test_a_position_can_be_kept_for_a_name_that_is_not_utf8(transcripts, hub, settled):
-    """SQLite takes no lone surrogates. (A record from such a file cannot be
-    hashed either, before or after this; one with nothing to ship must not
-    stop the run.)"""
-    path = transcripts("p", "s", [msg("user", "ok")])
+@pytest.mark.parametrize("text", ["ok", "a text long enough to be shipped"])
+def test_a_file_name_that_is_not_utf8_does_not_stop_the_run(transcripts, hub, settled,
+                                                            text):
+    path = transcripts("p", "s", [msg("user", text)])
     try:
         os.rename(path, os.fsencode(path.parent) + b"/bad-\xff.jsonl")
     except OSError:
         pytest.skip("this file system only takes UTF-8 names")
+    transcripts("p", "fine", [turn(1)])
     assert ship.run() == 0
-    assert len(rows()) == 1
+    assert len(rows()) == 2
+    assert texts(hub) == [TEXT % 1]
