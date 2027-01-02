@@ -308,7 +308,9 @@ def resolve(chain: list[dict], as_of: float | None = None) -> dict | None:
     """The row in force at ``as_of`` (default now), with ``previous`` (the
     value it replaced) and ``valid_to`` (when it stopped being true, if it
     has). None when nothing was true yet, or the latest row retired it."""
-    as_of = time.time() if as_of is None else as_of
+    # To the microsecond, as valid_from is stored: one rounded up is past the
+    # clock reading it came from, and a coarse clock can still show that reading.
+    as_of = round(time.time() if as_of is None else as_of, 6)
     position = None
     for i, fact in enumerate(chain):
         if timeaxis.instant(fact["valid_from"]) <= as_of:

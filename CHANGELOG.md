@@ -22,6 +22,11 @@ they have no corresponding tags.
   its command may not show the hit. The loop guard also recognises the `--json`
   form.
 
+### Fixed
+- A curated fact read within the same clock tick it was set in (up to about
+  15 ms on Windows before Python 3.13) could be missing, because its stored
+  start is rounded to the microsecond and "now" was not.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed
