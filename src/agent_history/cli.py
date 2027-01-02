@@ -113,6 +113,10 @@ def _build_parser() -> argparse.ArgumentParser:
                      "(AGENT_HISTORY_HUB_INGEST)")
     shp.add_argument("--dry-run", action="store_true", dest="dry_run",
                      help="report what would be sent; write and upload nothing")
+    shp.add_argument("--full", action="store_true",
+                     help="re-read all history instead of only what changed "
+                          "since the last run (a repair; sends only what the "
+                          "hub was never sent)")
     shp.add_argument("--migrate-keys", action="store_true", dest="migrate",
                      help="only alias already-shipped records under "
                           "path-independent keys (run before moving transcripts)")
@@ -1102,7 +1106,7 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                             where=args.where, tenant=args.tenant)
         if args.command == "ship":
             return ship.run(dry_run=args.dry_run, backfill=args.backfill,
-                            migrate_only=args.migrate)
+                            migrate_only=args.migrate, full=args.full)
         if args.command == "ship-jobs":
             from . import jobs
             return jobs.run(args.final, dry_run=args.dry_run, wait=args.wait)

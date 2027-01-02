@@ -20,6 +20,16 @@ nothing twice:
 The hub dedups by content, so even a crash between the steps costs only a
 repeated upload, never a lost or doubled record.
 
+A run reads only what changed. Each source (a transcript, a document, a
+database) gets a row in ``ship_sources`` once its records are safely queued:
+what its files looked like to ``stat``, and for an append-only transcript how
+far it was read. An unchanged source is skipped; a grown transcript is read
+from that offset, once a hash shows the bytes before it are the same ones.
+The rows only ever save work: dropping them (``ship --full``, or any new
+version, whose readers may see more) costs a re-read that the record hashes
+turn into nothing new. They are not `sync`'s ``files`` rows, which also exist
+for a transcript that was indexed but not shipped.
+
 Each record also carries its session's uid and any link aliases
 (``session_uid``, ``aliases``). The hub keeps the uid only if it equals its
 own derivation from this machine's inbox directory (the same value when the
@@ -37,18 +47,25 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.parse
 import uuid
 from collections import Counter
 from pathlib import Path
+from typing import Iterable
 
-from . import adapters, config, redact, sessions, stitch, store, textproc
+from . import (__version__, adapters, config, redact, sessions, stitch, store,
+               textproc)
 from .adapters import clean_agent_id, clean_agent_type, clean_session_ref
 
 BATCH_LINES = 2000
 FORMAT = 1
 UPLOAD_GROUP = 200      # batch files per rsync call (keeps argv short)
 BACKFILL_PAGE = 500
+# A file touched this recently may change again without its stat showing it
+# (timestamps are coarse), so it is looked at again on the next run.
+SETTLE_SECONDS = 5.0
+CHECKPOINT_SECONDS = 30.0   # how much reading a killed run can lose
 
 
 def record_hash(agent: str, origin: str, session_id: str, timestamp: str,
@@ -85,6 +102,10 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
     offset INTEGER NOT NULL, bridges TEXT NOT NULL DEFAULT '{}');
+-- What `ship` has read and queued, per source. `stat` is '' when the source
+-- must be looked at again whatever its files look like.
+CREATE TABLE IF NOT EXISTS ship_sources (
+    key TEXT PRIMARY KEY, stat TEXT NOT NULL, position TEXT NOT NULL);
 """
 
 
@@ -178,6 +199,27 @@ class State:
             "size=excluded.size, mtime_ns=excluded.mtime_ns, "
             "offset=excluded.offset, bridges=excluded.bridges",
             (path, size, mtime_ns, offset, json.dumps(bridges)))
+
+    def sources(self, full: bool = False) -> dict[str, tuple[str, dict | None]]:
+        """``(stat, position)`` per source already read, by key.
+
+        Empty, and forgotten when writable, on a ``full`` run or when another
+        version wrote the rows: its readers may have missed something."""
+        if full or self.get("ship_sources_version", "") != __version__:
+            if self.writable:
+                self.db.execute("DELETE FROM ship_sources")
+                self.set("ship_sources_version", __version__)   # commits both
+            return {}
+        return {key: (stat, json.loads(position)) for key, stat, position in
+                self.db.execute("SELECT key, stat, position FROM ship_sources")}
+
+    def save_sources(self, rows: list[tuple[str, str, dict | None]]) -> None:
+        """Record sources as read. Only once their records are queued."""
+        self.db.executemany(
+            "INSERT OR REPLACE INTO ship_sources(key, stat, position) "
+            "VALUES (?, ?, ?)",
+            [(key, stat, json.dumps(position)) for key, stat, position in rows])
+        self.db.commit()
 
     def get(self, key: str, default: str = "0") -> str:
         row = self.db.execute(
@@ -413,7 +455,7 @@ def upload(files: list[Path], dest: str, key: str | None) -> bool:
 # ------------------------------------------------------------------------- run
 
 def run(dry_run: bool = False, backfill: bool = False,
-        migrate_only: bool = False) -> int:
+        migrate_only: bool = False, full: bool = False) -> int:
     from . import trigger
 
     dest = config.hub_ingest()
@@ -422,7 +464,7 @@ def run(dry_run: bool = False, backfill: bool = False,
               "destination such as ahub@host:)", file=sys.stderr)
         return 1
     if dry_run:
-        return _run_locked(dest, True, backfill)
+        return _run_locked(dest, True, backfill, full)
     config.ensure_data_home()
     with trigger._exclusive(config.ship_lock_path()) as acquired:
         if not acquired:
@@ -437,10 +479,11 @@ def run(dry_run: bool = False, backfill: bool = False,
             finally:
                 state.close()
             return 0
-        return _run_locked(dest, False, backfill)
+        return _run_locked(dest, False, backfill, full)
 
 
-def _run_locked(dest: str | None, dry_run: bool, backfill: bool) -> int:
+def _run_locked(dest: str | None, dry_run: bool, backfill: bool,
+                full: bool = False) -> int:
     state = State.open(writable=not dry_run)
     try:
         outbox = config.outbox_dir()
@@ -454,7 +497,7 @@ def _run_locked(dest: str | None, dry_run: bool, backfill: bool) -> int:
             migrate_portable(state)
 
         batches = Batches(state, outbox, dry_run)
-        _collect(batches)
+        _collect(batches, state, full)
         watermark = None
         if backfill:
             watermark = _collect_index(batches, state)
@@ -509,21 +552,93 @@ def deliver(state: State, outbox: Path, dest: str | None,
     return ok, done, remaining
 
 
-def _collect(batches: Batches) -> None:
-    """Records from every local adapter. The inbox is excluded: a hub's own
-    queue is other machines' history, not this one's to re-ship."""
+def _add_records(batches: Batches, records: Iterable[adapters.Record]) -> None:
+    for record in records:
+        if textproc.is_injection(record.text):
+            continue
+        batches.add(agent=record.agent, origin=record.origin,
+                    session_id=record.session_id, cwd=record.cwd,
+                    timestamp=record.timestamp, role=record.role,
+                    text=record.text, aliases=record.aliases,
+                    agent_id=record.agent_id, agent_type=record.agent_type,
+                    sidechain=record.sidechain, fork_of=record.fork_of)
+
+
+def _look(files: tuple[Path, ...]) -> tuple[str, float] | None:
+    """What ``files`` look like to stat, and when one last changed; None when
+    the first of them cannot be seen.
+
+    ctime and inode catch what size and mtime miss: a rewrite that puts the
+    old mtime back, and a different file moved into place."""
+    seen: list[list[int] | None] = []
+    newest = 0
+    for path in files:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            seen.append(None)
+            continue
+        except OSError:
+            return None
+        seen.append([st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino])
+        newest = max(newest, st.st_mtime_ns, st.st_ctime_ns)
+    if seen[0] is None:
+        return None
+    return json.dumps(seen), newest / 1e9
+
+
+def _collect(batches: Batches, state: State, full: bool = False) -> None:
+    """New records from every local adapter, reading only changed sources.
+
+    The inbox is excluded: a hub's own queue is other machines' history, not
+    this one's to re-ship."""
+    known = state.sources(full)
+    done: list[tuple[str, str, dict | None]] = []
+    saved_at = time.monotonic()
+
+    def checkpoint() -> None:
+        nonlocal saved_at
+        batches.flush()     # a source counts as read once its records are queued
+        state.save_sources(done)
+        done.clear()
+        saved_at = time.monotonic()
+
     for adapter in adapters.available_adapters():
         if adapter.name == "inbox":
             continue
-        for record in adapter.records():
-            if textproc.is_injection(record.text):
+        if not hasattr(adapter, "sources"):
+            _add_records(batches, adapter.records())
+            continue
+        settle = max(SETTLE_SECONDS, getattr(adapter, "settle_seconds", 0.0))
+        for source in adapter.sources():
+            # A file name that is not UTF-8 cannot be a SQLite value as it is.
+            key = f"{adapter.name}:{source.key}".encode(
+                "utf-8", "backslashreplace").decode()
+            before = known.get(key)
+            stat, position = before or ("", None)
+            # Clock, then stat, then read: a change during the read leaves a
+            # stat that no longer matches, so the next run looks again.
+            now = time.time()
+            look = _look(source.files)
+            if (look and look[0] == stat
+                    and (source.intact is None or source.intact(position))):
                 continue
-            batches.add(agent=record.agent, origin=record.origin,
-                        session_id=record.session_id, cwd=record.cwd,
-                        timestamp=record.timestamp, role=record.role,
-                        text=record.text, aliases=record.aliases,
-                        agent_id=record.agent_id, agent_type=record.agent_type,
-                        sidechain=record.sidechain, fork_of=record.fork_of)
+            try:
+                if source.resume:
+                    records, position = source.resume(position)
+                else:
+                    records = source.read()
+                _add_records(batches, records)
+            except adapters.Unreadable:
+                continue
+            settled = look is not None and now - look[1] >= settle
+            after = (look[0] if settled else "", position)
+            if after != before and not batches.dry_run:
+                done.append((key, *after))
+                if time.monotonic() - saved_at >= CHECKPOINT_SECONDS:
+                    checkpoint()
+    if not batches.dry_run:
+        checkpoint()
 
 
 def _fork_parent_sid(db, uid: str | None) -> str | None:
