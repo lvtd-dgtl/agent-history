@@ -11,6 +11,18 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Added
+- **`agent-history leads "<query>"`** and the `history_leads` MCP tool: up to
+  5 (`-k`, max 10) pointers to past sessions instead of excerpts. Each has the
+  date and age, who spoke, machine, project, a redacted snippet of at most 80
+  characters, flags (possibly superseded, different project) and the `show`
+  command that opens it. Works against a local index and against a hub as it
+  is; no protocol change. A lead shows at most what `search` would, with
+  the standard redaction plus a few explicit credential forms, and says when
+  its command may not show the hit. The loop guard also recognises the `--json`
+  form.
+- `ship --full` re-reads all history on demand, as a repair.
+
 ### Changed
 - **`ship` reads only what changed.** Every run used to parse all history on
   the machine and drop what was already sent. Now an unchanged file is
@@ -22,10 +34,10 @@ they have no corresponding tags.
   last full read is over 24 hours old (`AGENT_HISTORY_SHIP_FULL_HOURS`, `0` to
   turn off), and re-sends nothing.
 
-### Added
-- `ship --full` re-reads all history on demand, as a repair.
-
 ### Fixed
+- A curated fact read within the same clock tick it was set in (up to about
+  15 ms on Windows before Python 3.13) could be missing, because its stored
+  start is rounded to the microsecond and "now" was not.
 - One unreadable or malformed source no longer stops `ship`: it is named on
   stderr, the rest is shipped, and it is tried again on the next run.
 
