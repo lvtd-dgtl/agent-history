@@ -11,6 +11,17 @@ they have no corresponding tags.
 
 ## [Unreleased]
 
+### Changed
+- **`ship` reads only what changed.** Every run used to parse all history on
+  the machine and drop what was already sent. Now an unchanged transcript,
+  document or database is skipped, and a transcript that grew is read from
+  where the last run stopped (a hash of the earlier bytes guards against a
+  rewritten file). What is shipped is the same. The first run after an upgrade
+  still reads everything once and re-sends nothing.
+
+### Added
+- `ship --full` re-reads all history on demand, as a repair.
+
 ## [0.21.1] — 2026-12-11
 
 ### Fixed

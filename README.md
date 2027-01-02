@@ -770,7 +770,15 @@ $ agent-history ship --dry-run              # counts only, writes and sends noth
 $ agent-history ship                        # new records since last time
 $ agent-history ship --backfill-from-index  # also chunks already in your index,
                                             # incl. transcripts that no longer exist
+$ agent-history ship --full                 # re-read everything, as a repair
 ```
+
+A run reads only what changed since the last one: an unchanged file or
+database is skipped on its `stat`, and a transcript that grew is read from
+where the last run stopped, once a hash shows the part before it is the same.
+What was read is kept in `ship.db` and only ever saves work, since every
+record is still checked against what was already sent. The first run after an
+upgrade reads everything once, as does `--full`.
 
 Run it from a timer (`deploy/machine/`: a systemd user unit every 2
 minutes). With `AGENT_HISTORY_HUB_INGEST` set, the SessionEnd/PreCompact
