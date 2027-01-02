@@ -258,6 +258,7 @@ def test_scrub_is_idempotent(transcripts, fake_embed, monkeypatch, capsys):
 # The known gap (hub note, 2026-10-27): bare tokens with no NAME= in front.
 OPS = "".join(["ops_", "eyJzaWduSW5BZGRyZXNzIjoibXkuMXBhc3N3b3JkLmNvbSIsInVzZXJBdXRoIjp7Im1ldGhvZCI6IlNSUGct"])
 SCRB = "".join(["scrb_", "agt_", "7Qm2Xv9LpR4sT8wY1zB6"])
+MCPR = "".join(["mcpr_", "Xq7-Lm2pR9sT4vW8yZ1bC6dF3gH5jK0nQ_aE2iO7uY"])
 
 
 @pytest.mark.parametrize("text,cls", [
@@ -280,4 +281,22 @@ def test_bare_1password_and_scribe_tokens_are_redacted(text, cls):
     "scrb_agt_short is not a key",
 ])
 def test_names_that_merely_start_like_tokens_survive(text):
+    assert redact.redact(text)[0] == text
+
+
+@pytest.mark.parametrize("text", [
+    f"router client alex: {MCPR}",
+    f"cat clients.txt\n{MCPR}\n",
+])
+def test_bare_router_client_tokens_are_redacted(text):
+    clean, found = redact.redact(text)
+    assert MCPR not in clean
+    assert "[REDACTED:mcp_router_token]" in clean
+
+
+@pytest.mark.parametrize("text", [
+    "the mcpr_clients table",
+    "mcpr_short is not a token",
+])
+def test_router_names_that_merely_start_like_tokens_survive(text):
     assert redact.redact(text)[0] == text
